@@ -3,23 +3,31 @@
 import configparser
 import json
 import os
+import subprocess
 import sys
 
 from Pyro5 import config as pyro_config
 
-from maestral.daemon import CommunicationError, MaestralProxy, is_running
+from maestral.constants import BUNDLE_ID
+from maestral.daemon import CommunicationError, MaestralProxy, is_running, wait_for_startup
 from maestral.utils.appdirs import get_conf_path, get_log_path
 
 
 def main(action: str) -> None:
     pyro_config.COMMTIMEOUT = 20
     profile = "maestral"
+    job = f"gui/{os.getuid()}/{BUNDLE_ID}-daemon.{profile}"
     result = {
         "status": "Sync service offline",
         "folder": "",
         "log": get_log_path("maestral", f"{profile}.log", create=False),
     }
     try:
+        if action == "start":
+            # A service the user stopped remains stopped until they select Start.
+            subprocess.run(["/bin/launchctl", "kickstart", job], check=True, capture_output=True, timeout=10)
+            wait_for_startup(profile, timeout=10)
+            action = "status"
         with MaestralProxy(profile, fallback=False) as daemon:
             if action == "pause":
                 daemon.stop_sync()
@@ -29,20 +37,32 @@ def main(action: str) -> None:
             elif action != "status":
                 raise ValueError(f"Unknown action: {action}")
 
-            folder = daemon.get_conf("sync", "path")
-            fatal = daemon.fatal_errors
-            issues = daemon.sync_errors
+            state = daemon.get_status_summary()
+            folder = state["folder"]
+            has_folder = bool(folder) and os.path.isdir(folder)
             result.update(
-                folder=folder if folder and os.path.isdir(folder) else "",
-                status=fatal[0].title if fatal else daemon.status,
-                paused=daemon.paused,
-                connected=daemon.connected,
-                issueCount=len(issues) + len(fatal),
-                canToggle=not fatal and bool(daemon.get_conf("auth", "account_id")) and bool(folder),
+                folder=folder if has_folder else "",
+                status=state["status"],
+                paused=state["paused"],
+                connected=state["connected"],
+                issueCount=state["issue_count"],
+                canToggle=state["can_toggle"] and (not state["paused"] or has_folder),
             )
     except CommunicationError:
         if is_running(profile):
             result["status"] = "Waiting for sync service"
+        else:
+            try:
+                job_status = subprocess.run(
+                    ["/bin/launchctl", "print", job],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                result["canStart"] = job_status.returncode == 0
+            except OSError, subprocess.TimeoutExpired:
+                result["canStart"] = False
         # The live daemon owns its config. Read the saved path without instantiating
         # UserConfig, whose initializer can write changes back to disk.
         config = configparser.ConfigParser(interpolation=None)
@@ -50,7 +70,7 @@ def main(action: str) -> None:
             config.read(get_conf_path("maestral", f"{profile}.ini", create=False))
             path = config.get("sync", "path", fallback="")
             result["folder"] = path if os.path.isdir(path) else ""
-        except configparser.Error:
+        except OSError, configparser.Error:
             pass
     except Exception as exc:
         result["status"] = str(exc) or type(exc).__name__

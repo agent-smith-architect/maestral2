@@ -270,10 +270,15 @@ def gui(config_name: str) -> None:
     # Find all entry points for "maestral_gui" registered by other packages.
     gui_entry_points = entry_points(group="maestral_gui")
 
-    if not gui_entry_points and sys.platform == "darwin" and config_name == "maestral":
+    if not gui_entry_points and sys.platform == "darwin":
         import subprocess
         from pathlib import Path
 
+        if config_name != "maestral":
+            raise CliException(
+                "The native macOS menu uses the default profile. "
+                f"Use the CLI for profile {config_name!r}."
+            )
         app = Path.home() / "Applications" / "Maestral2.app"
         if app.is_dir():
             subprocess.run(["/usr/bin/open", "-g", str(app)], check=True)

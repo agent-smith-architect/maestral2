@@ -8,6 +8,7 @@ struct SyncState: Decodable {
     var connected: Bool?
     var issueCount: Int?
     var canToggle: Bool?
+    var canStart: Bool?
 
     var symbol: String {
         if (issueCount ?? 0) > 0 { return "exclamationmark.icloud" }
@@ -70,8 +71,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         issues.title = "\(count) sync issue" + (count == 1 ? "" : "s")
         issues.isHidden = count == 0
         issues.isEnabled = false
-        toggle.title = state.paused == true ? "Resume Sync" : "Pause Sync"
-        toggle.isEnabled = !busy && state.canToggle == true
+        if state.canStart == true {
+            toggle.title = "Start Sync Service"
+        } else {
+            toggle.title = state.paused == true ? "Resume Sync" : "Pause Sync"
+        }
+        toggle.isEnabled = !busy && (state.canToggle == true || state.canStart == true)
         folder.isEnabled = !(state.folder ?? "").isEmpty
         log.isEnabled = !(state.log ?? "").isEmpty
         let description = "Maestral2 — " + state.status
@@ -129,7 +134,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleSync() { request(state.paused == true ? "resume" : "pause") }
+    @objc private func toggleSync() {
+        if state.canStart == true {
+            request("start")
+        } else {
+            request(state.paused == true ? "resume" : "pause")
+        }
+    }
     @objc private func openFolder() { open(state.folder) }
     @objc private func openLog() { open(state.log) }
     @objc private func quit() { NSApp.terminate(nil) }

@@ -586,6 +586,31 @@ class Maestral:
         else:
             return self._log_handler_info_cache.get_last_message()
 
+    def get_status_summary(self) -> dict[str, str | int | bool]:
+        """Read the daemon's cached state for a frontend without unlocking the keyring."""
+        configured = bool(self._conf.get("auth", "account_id"))
+        connected = configured and self.manager.connected
+        paused = self.paused
+        folder = self.sync.dropbox_path
+        fatal = self.fatal_errors
+        if fatal:
+            status = fatal[0].title
+        elif paused:
+            status = PAUSED
+        elif not connected:
+            status = CONNECTING
+        else:
+            status = self._log_handler_info_cache.get_last_message() or IDLE
+
+        return {
+            "status": status,
+            "paused": paused,
+            "connected": connected,
+            "folder": folder,
+            "issue_count": self.sync.sync_error_count() + len(fatal),
+            "can_toggle": configured and bool(folder) and not fatal,
+        }
+
     @property
     def sync_errors(self) -> list[SyncErrorEntry]:
         """

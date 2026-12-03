@@ -7,8 +7,35 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from importlib.metadata import version
 from pathlib import Path
+
+
+def quit_installed_menu(app: Path, identifier: str) -> None:
+    """Stop only this user's installed companion so Launch Services opens the new binary."""
+    from ctypes import CDLL
+    from ctypes.util import find_library
+
+    from rubicon.objc import ObjCClass
+
+    CDLL(find_library("AppKit"))
+    applications = ObjCClass("NSRunningApplication")
+    for running in applications.runningApplicationsWithBundleIdentifier(identifier):
+        if Path(str(running.bundleURL.path)).resolve() != app.resolve():
+            continue
+        pid = running.processIdentifier
+        if not running.terminate():
+            raise RuntimeError(f"Could not quit {app}. Quit the menu and retry.")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"{app} is still running. Quit the menu and retry.")
 
 
 def main() -> None:
@@ -58,6 +85,7 @@ def main() -> None:
         subprocess.run(["codesign", "--force", "--sign", "-", str(staged)], check=True)
         old = Path(tmp) / "previous.app"
         if app.exists():
+            quit_installed_menu(app, bundle)
             app.rename(old)
         try:
             staged.rename(app)

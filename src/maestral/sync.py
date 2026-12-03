@@ -904,8 +904,12 @@ class SyncEngine:
 
     def has_sync_errors(self) -> bool:
         """Returns ``True`` in case of sync errors, ``False`` otherwise."""
+        return self.sync_error_count() > 0
+
+    def sync_error_count(self) -> int:
+        """Count sync errors without loading individual records."""
         with self._database_access():
-            return self._sync_errors_table.count() > 0
+            return self._sync_errors_table.count()
 
     def sync_errors_for_path(
         self, dbx_path_lower: str, direction: SyncDirection | None = None

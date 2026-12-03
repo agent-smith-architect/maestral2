@@ -1,4 +1,5 @@
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
@@ -75,3 +76,31 @@ def test_check_for_updates_empty_or_404(m: Maestral, monkeypatch: pytest.MonkeyP
 def test_not_linked_error(m: Maestral) -> None:
     with pytest.raises(NotLinkedError):
         m.get_metadata("/test")
+
+
+def test_status_summary_uses_cached_connection_and_counts(m: Maestral, tmp_path: Path) -> None:
+    m.set_conf("auth", "account_id", "configured-account")
+    m.sync.dropbox_path = str(tmp_path)
+    with (
+        patch.object(type(m), "paused", new_callable=PropertyMock, return_value=False) as paused,
+        patch.object(
+            type(m.client), "linked", new_callable=PropertyMock, side_effect=AssertionError("status read credentials")
+        ),
+        patch.object(
+            type(m.sync),
+            "sync_errors",
+            new_callable=PropertyMock,
+            side_effect=AssertionError("status loaded the error list"),
+        ),
+        patch.object(m.sync, "sync_error_count", return_value=3),
+    ):
+        for connected in (False, True):
+            with patch.object(m.manager, "connected", connected):
+                result = m.get_status_summary()
+            assert result["connected"] is connected
+            assert result["paused"] is False
+            assert result["issue_count"] == 3
+            assert result["can_toggle"] is True
+            assert result["folder"] == str(tmp_path)
+        paused.return_value = True
+        assert m.get_status_summary()["status"] == maestral.main.PAUSED
