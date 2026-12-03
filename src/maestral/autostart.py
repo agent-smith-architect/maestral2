@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,27 @@ class SupportedImplementations(Enum):
     systemd = "systemd"
     launchd = "launchd"
     xdg_desktop = "xdg_desktop"
+
+
+def _write_file_atomic(destination: str, data: bytes) -> None:
+    """Atomically writes ``data`` to ``destination`` via a sibling temp file."""
+    parent = osp.dirname(destination) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, destination)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 class AutoStartBase:
@@ -110,25 +132,43 @@ class AutoStartSystemd(AutoStartBase):
         if install_dict:
             self.service_config["Install"].update(install_dict)
 
-        # write to file in ~/.local/share/systemd/user
-        with open(self.destination, "w") as f:
-            self.service_config.write(f)
+    def _write_unit_file(self) -> None:
+        import io
+
+        buf = io.StringIO()
+        self.service_config.write(buf)
+        _write_file_atomic(self.destination, buf.getvalue().encode("utf-8"))
 
     def enable(self) -> None:
+        self._write_unit_file()
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
         res = subprocess.run(
-            ["systemctl", "--user", "enable", self.service_name], check=False
+            ["systemctl", "--user", "enable", self.service_name],
+            check=False,
+            capture_output=True,
+            text=True,
         )
 
         if res.returncode != 0:
-            raise MaestralApiError("Could not enable autostart", str(res.stderr))
+            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+            raise MaestralApiError("Could not enable autostart", detail)
 
     def disable(self) -> None:
         res = subprocess.run(
-            ["systemctl", "--user", "disable", self.service_name], check=False
+            ["systemctl", "--user", "disable", self.service_name],
+            check=False,
+            capture_output=True,
+            text=True,
         )
 
         if res.returncode != 0:
-            raise MaestralApiError("Could not disable autostart", str(res.stderr))
+            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+            raise MaestralApiError("Could not disable autostart", detail)
 
     @property
     def enabled(self) -> bool:
@@ -165,10 +205,8 @@ class AutoStartLaunchd(AutoStartBase):
         self.plist_dict.update(kwargs)
 
     def enable(self) -> None:
-        os.makedirs(self.path, exist_ok=True)
-
-        with open(self.destination, "wb") as f:
-            plistlib.dump(self.plist_dict, f, sort_keys=False)
+        data = plistlib.dumps(self.plist_dict, sort_keys=False)
+        _write_file_atomic(self.destination, data)
 
     def disable(self) -> None:
         try:
@@ -230,7 +268,9 @@ class AutoStartXDGDesktop(AutoStartBase):
             os.chmod(self.destination, st.st_mode | stat.S_IEXEC)
 
         except Exception as exc:
-            raise MaestralApiError("Could not enable autostart", exc.args[0])
+            raise MaestralApiError(
+                "Could not enable autostart", str(exc) or type(exc).__name__
+            )
 
     def disable(self) -> None:
         try:
@@ -238,7 +278,9 @@ class AutoStartXDGDesktop(AutoStartBase):
         except (FileNotFoundError, NotADirectoryError):
             pass
         except Exception as exc:
-            raise MaestralApiError("Could not enable autostart", exc.args[0])
+            raise MaestralApiError(
+                "Could not disable autostart", str(exc) or type(exc).__name__
+            )
 
     @property
     def enabled(self) -> bool:
@@ -388,9 +430,7 @@ class AutoStart:
         self.enabled = not self.enabled
 
     def enable(self) -> None:
-        """Enable autostart."""
-        if self.enabled:
-            return
+        """Enable or refresh autostart configuration."""
         self._impl.enable()
 
     def disable(self) -> None:

@@ -21,7 +21,6 @@ import sys
 import threading
 import time
 from pprint import pformat
-from shlex import quote
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, ContextManager, Iterable
 
@@ -382,8 +381,9 @@ def start_maestral_daemon(
     from .logging import scoped_logger, setup_logging
     from .main import Maestral
 
-    setup_logging(config_name, stderr=log_to_stderr)
+    early_handlers = setup_logging(config_name, stderr=log_to_stderr)
     dlogger = scoped_logger(__name__, config_name)
+    root_logger = scoped_logger("maestral", config_name)
     sd_notifier = SystemdNotifier()
 
     dlogger.info("Starting daemon")
@@ -393,6 +393,9 @@ def start_maestral_daemon(
     if threading.current_thread() is not threading.main_thread():
         msg = "Must run daemon in main thread"
         dlogger.error(msg)
+        for handler in early_handlers:
+            root_logger.removeHandler(handler)
+            handler.close()
         raise RuntimeError(msg)
 
     dlogger.debug("Environment:\n%s", pformat(os.environ.copy()))
@@ -404,10 +407,14 @@ def start_maestral_daemon(
         dlogger.debug("Acquired daemon lock: %r", lock.path)
     else:
         dlogger.error("Could not acquire lock, daemon is already running")
+        for handler in early_handlers:
+            root_logger.removeHandler(handler)
+            handler.close()
         return
 
     maestral_daemon: Maestral | None = None
     loop: asyncio.AbstractEventLoop | None = None
+    watchdog_task: asyncio.Task[None] | None = None
     try:
         # ==== System integration ======================================================
         # Integrate with CFRunLoop on macOS using RubiconEventLoop directly (avoids
@@ -423,27 +430,6 @@ def start_maestral_daemon(
                 loop = rubicon_eventloop.EventLoopPolicy().new_event_loop()
         else:
             loop = asyncio.new_event_loop()
-
-        # Notify systemd that we have started.
-        if NOTIFY_SOCKET:
-            dlogger.debug("Running as systemd notify service")
-            dlogger.debug("NOTIFY_SOCKET = %s", NOTIFY_SOCKET)
-
-        sd_notifier.notify("READY=1")
-
-        # Notify systemd periodically if alive.
-        if IS_WATCHDOG and WATCHDOG_USEC:
-            async def periodic_watchdog() -> None:
-                if WATCHDOG_USEC:
-                    sleep = int(WATCHDOG_USEC)
-                    while True:
-                        sd_notifier.notify("WATCHDOG=1")
-                        await asyncio.sleep(sleep / (2 * 10**6))
-
-            dlogger.debug("Running as systemd watchdog service")
-            dlogger.debug("WATCHDOG_USEC = %s", WATCHDOG_USEC)
-            dlogger.debug("WATCHDOG_PID = %s", WATCHDOG_PID)
-            loop.create_task(periodic_watchdog())
 
         # ==== Run Maestral as Pyro server =============================================
         # Get socket for config name.
@@ -485,6 +471,28 @@ def start_maestral_daemon(
             for s in signals:
                 loop.add_signal_handler(s, maestral_daemon.shutdown_daemon)
 
+            # Notify systemd only after initialization, socket binding, and signal
+            # handlers are in place.
+            if NOTIFY_SOCKET:
+                dlogger.debug("Running as systemd notify service")
+                dlogger.debug("NOTIFY_SOCKET = %s", NOTIFY_SOCKET)
+
+            sd_notifier.notify("READY=1")
+
+            # Notify systemd periodically if alive.
+            if IS_WATCHDOG and WATCHDOG_USEC:
+                async def periodic_watchdog() -> None:
+                    if WATCHDOG_USEC:
+                        sleep = int(WATCHDOG_USEC)
+                        while True:
+                            sd_notifier.notify("WATCHDOG=1")
+                            await asyncio.sleep(sleep / (2 * 10**6))
+
+                dlogger.debug("Running as systemd watchdog service")
+                dlogger.debug("WATCHDOG_USEC = %s", WATCHDOG_USEC)
+                dlogger.debug("WATCHDOG_PID = %s", WATCHDOG_PID)
+                watchdog_task = loop.create_task(periodic_watchdog())
+
             loop.run_until_complete(shutdown_future)
 
             for socket in daemon.sockets:
@@ -501,8 +509,19 @@ def start_maestral_daemon(
         # Notify systemd that we are shutting down.
         sd_notifier.notify("STOPPING=1")
 
+        if watchdog_task is not None and not watchdog_task.done():
+            watchdog_task.cancel()
+            if loop is not None and not loop.is_closed():
+                loop.run_until_complete(
+                    asyncio.gather(watchdog_task, return_exceptions=True)
+                )
+
         if maestral_daemon is not None:
             maestral_daemon.close()
+        else:
+            for handler in early_handlers:
+                root_logger.removeHandler(handler)
+                handler.close()
         if loop is not None and not loop.is_closed():
             loop.close()
 
@@ -513,8 +532,9 @@ def _spawn_detached_process(args: list[str], env: dict[str, str]) -> int:
     """
     Spawns a detached background process in a new session while preserving
     ``close_fds=True`` semantics cleanly on both Linux and macOS, without leaving an
-    unwaited ``Popen`` handle or per-fd ``POSIX_SPAWN_CLOSE`` races (which fail with
-    ``EBADF`` on macOS non-inherited descriptors such as ``kqueue``).
+    unwaited ``Popen`` handle, inherited caller stdio pipes, or per-fd
+    ``POSIX_SPAWN_CLOSE`` races (which fail with ``EBADF`` on macOS non-inherited
+    descriptors such as ``kqueue``).
     """
     r_fd, w_fd = os.pipe()
     try:
@@ -527,6 +547,9 @@ def _spawn_detached_process(args: list[str], env: dict[str, str]) -> int:
         subprocess.run(
             [sys.executable, "-S", "-c", launcher],
             env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
             pass_fds=(w_fd,),
             start_new_session=True,
@@ -567,10 +590,9 @@ def start_maestral_daemon_process(
     if is_running(config_name):
         return Start.AlreadyRunning
 
-    # Protect against injection.
-    cc = quote(config_name).strip("'")
-
-    script = f'import maestral.daemon; maestral.daemon.start_maestral_daemon("{cc}")'
+    script = (
+        f"import maestral.daemon; maestral.daemon.start_maestral_daemon({config_name!r})"
+    )
 
     env = os.environ.copy()
     env.update(ENV)
@@ -582,19 +604,27 @@ def start_maestral_daemon_process(
     except Exception as exc:
         from .logging import scoped_logger, setup_logging
 
-        setup_logging(config_name, stderr=False)
+        root_logger = scoped_logger("maestral", config_name)
+        err_handlers = setup_logging(config_name, stderr=False)
         clogger = scoped_logger(__name__, config_name)
 
-        clogger.error("Could not communicate with daemon", exc_info=exc_info_tuple(exc))
-
-        # Let's check if the daemon is running
         try:
-            os.kill(pid, 0)
-            clogger.error("Daemon is running but not responsive, killing now")
-        except OSError:
-            clogger.error("Daemon quit unexpectedly")
-        else:
-            os.kill(pid, signal.SIGTERM)
+            clogger.error(
+                "Could not communicate with daemon", exc_info=exc_info_tuple(exc)
+            )
+
+            # Let's check if the daemon is running
+            try:
+                os.kill(pid, 0)
+                clogger.error("Daemon is running but not responsive, killing now")
+            except OSError:
+                clogger.error("Daemon quit unexpectedly")
+            else:
+                _send_signal(pid, signal.SIGTERM)
+        finally:
+            for handler in err_handlers:
+                root_logger.removeHandler(handler)
+                handler.close()
 
         return Start.Failed
     else:

@@ -271,8 +271,10 @@ def to_existing_unnormalized_path(
         itself does not exist.
     """
     if platform.system() == "Darwin" and norm_func is normalize:
+        rel_path = path.lstrip(osp.sep)
+        full_path = osp.join(root, rel_path) if rel_path else root
         try:
-            return _macos_get_canonically_cased_path(path)
+            return _macos_get_canonically_cased_path(full_path)
         except FileNotFoundError:
             raise
         except OSError:
