@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "2.0.0"
+version = "2.1.0"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
 maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
 license = { text = "MIT" }
@@ -27,7 +27,7 @@ dependencies = [
     "keyring>=22",
     "keyrings.alt>=3.1.0",
     "packaging",
-    "pathspec>=0.5.8",
+    "pathspec>=1.0.0",
     "Pyro5>=5.10",
     "requests>=2.16.2",
     "rich",
@@ -84,7 +84,7 @@ target-version = "py314"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W"]
+select = ["E", "F", "W", "B008", "B020", "B023", "RUF012", "SIM115", "PLW1510"]
 ignore = ["E203"]
 
 [tool.mypy]

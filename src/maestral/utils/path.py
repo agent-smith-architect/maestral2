@@ -182,8 +182,8 @@ def get_existing_equivalent_paths(
 
     potential_candidates = {-1: [root]}
 
-    for root, dirs, files in os.walk(root):
-        n_components_current_root = len(_path_components(root))
+    for dirpath, dirs, files in os.walk(root):
+        n_components_current_root = len(_path_components(dirpath))
         depth = n_components_current_root - n_components_root
 
         all_dirs = dirs.copy()
@@ -208,7 +208,7 @@ def get_existing_equivalent_paths(
                 if norm_func(filename) == component_normalized:
                     files.append(filename)
 
-        new_candidates = [osp.join(root, name) for name in itertools.chain(dirs, files)]
+        new_candidates = [osp.join(dirpath, name) for name in itertools.chain(dirs, files)]
 
         if new_candidates:
             potential_candidates[depth] = (

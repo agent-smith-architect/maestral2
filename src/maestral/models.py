@@ -425,7 +425,7 @@ class SyncEvent(Model):
             change_time = stat.st_ctime if stat else None
             size = stat.st_size if stat else 0
             try:
-                symlink_target = os.readlink(os.fsdecode(event.src_path))
+                symlink_target = os.readlink(os.fsdecode(to_path))
             except OSError:
                 symlink_target = None
 

@@ -122,7 +122,7 @@ def check_connection(
     :returns: Connection availability.
     """
     if urlparse(hostname).scheme not in ["http", "https"]:
-        hostname = "http://" + hostname
+        hostname = "https://" + hostname
     try:
         requests.head(hostname, timeout=timeout)
         return True

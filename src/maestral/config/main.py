@@ -32,7 +32,7 @@ DEFAULTS_CONFIG: _DefaultsType = {
         "update_notification_interval": 60 * 60 * 24 * 7,  # default: weekly
         "bandwidth_limit_up": 0.0,  # upload limit in bytes / sec (0 = unlimited)
         "bandwidth_limit_down": 0.0,  # download limit in bytes / sec (0 = unlimited)
-        "max_parallel_uploads": 6,  # max number of parallel downloads
+        "max_parallel_uploads": 6,  # max number of parallel uploads
         "max_parallel_downloads": 6,  # max number of parallel downloads
     },
     "sync": {
@@ -40,8 +40,9 @@ DEFAULTS_CONFIG: _DefaultsType = {
         "excluded_items": [],  # files and folders excluded from sync
         "max_cpu_percent": 20.0,  # max CPU usage target (100% = all cores busy)
         "keep_history": 60 * 60 * 24 * 7,  # default: one week
-        "upload": True,  # if download sync is enabled
-        "download": True,  # if upload sync is enabled
+        "upload": True,  # if upload sync is enabled
+        "download": True,  # if download sync is enabled
+        "ignore_symlinks": False,  # silently skip local symlinks instead of recording sync errors
     },
 }
 

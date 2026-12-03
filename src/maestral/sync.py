@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pprint import pformat
 from queue import Empty, Queue
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK
 from tempfile import NamedTemporaryFile
 from threading import Condition, Event, RLock, current_thread
 from typing import (
@@ -232,6 +232,7 @@ class FSEventHandler(FileSystemEventHandler):
 
         self._ignored_events = set()
         self.ignore_timeout = 2.0
+        self.ignore_symlinks = False
         self.local_file_event_queue = Queue()
 
     @property
@@ -382,7 +383,8 @@ class FSEventHandler(FileSystemEventHandler):
             return
 
         # Skip special filesystem nodes (sockets, FIFOs, device files) that Dropbox
-        # cannot represent and that cannot be safely opened/hashed.
+        # cannot represent and that cannot be safely opened/hashed. Optionally also
+        # skip local symlinks when configured via ``sync.ignore_symlinks``.
         if event.event_type in (
             EVENT_TYPE_CREATED,
             EVENT_TYPE_MODIFIED,
@@ -393,8 +395,11 @@ class FSEventHandler(FileSystemEventHandler):
                 st = os.lstat(target_path)
             except OSError:
                 st = None
-            if st is not None and not is_supported_item_mode(st.st_mode):
-                return
+            if st is not None:
+                if not is_supported_item_mode(st.st_mode):
+                    return
+                if self.ignore_symlinks and S_ISLNK(st.st_mode):
+                    return
 
         # Check if event should be ignored.
         if self._is_ignored(event):
@@ -578,7 +583,7 @@ class SyncEngine:
         self.sync_lock = RLock()  # Upload and download cycles.
         self._db_lock = RLock()  # DB access.
         self._tree_traversal = RLock()  # Sync activity across multiple levels.
-        max_parallel_downloads = self._conf.get("app", "max_parallel_uploads")
+        max_parallel_downloads = self._conf.get("app", "max_parallel_downloads")
         self._parallel_down_semaphore = threading.Semaphore(max_parallel_downloads)
         max_parallel_uploads = self._conf.get("app", "max_parallel_uploads")
         self._parallel_up_semaphore = threading.Semaphore(max_parallel_uploads)
@@ -597,27 +602,46 @@ class SyncEngine:
             self.remote_cursor = ""
             self.local_cursor = 0.0
 
-        self._connection = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._db = Database(self._connection)
+        self._open_db()
 
         try:
             self._create_or_load_db()
         except DatabaseError:
             # Reading tables may fail if the DB was corrupted. This should happen very
             # rarely, see https://sqlite.org/howtocorrupt.html. Attempt to recover by
-            # deleting DB and resetting sync state to trigger reindexing.
+            # closing the corrupt connection, deleting DB files, reopening, and
+            # resetting sync state to trigger reindexing.
 
             self._logger.warning("Database error, resetting sync state")
+
+            try:
+                self._connection.close()
+            except sqlite3.Error:
+                pass
 
             self._state.reset_to_defaults("sync")
             self.reload_cached_config()
             delete(self._db_path)
+            delete(f"{self._db_path}-wal")
+            delete(f"{self._db_path}-shm")
 
+            self._open_db()
             self._create_or_load_db()
 
         # Caches.
         self._case_conversion_cache = LRUCache(capacity=5000)
         self.clean_cache_dir(raise_error=False)
+
+    def _open_db(self) -> None:
+        self._connection = sqlite3.connect(self._db_path, check_same_thread=False)
+        try:
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA synchronous=NORMAL")
+            self._connection.execute("PRAGMA busy_timeout=30000")
+        except sqlite3.DatabaseError:
+            # Defer corruption handling to _create_or_load_db() recovery path.
+            pass
+        self._db = Database(self._connection)
 
     def _create_or_load_db(self) -> None:
         with self._database_access():
@@ -641,6 +665,8 @@ class SyncEngine:
             self._conf.get("sync", "max_cpu_percent") * CPU_CORE_COUNT
         )
         self._local_cursor: float = self._state.get("sync", "lastsync")
+        self._ignore_symlinks: bool = bool(self._conf.get("sync", "ignore_symlinks"))
+        self.fs_events.ignore_symlinks = self._ignore_symlinks
 
         self._is_fs_case_sensitive = self._check_fs_case_sensitive()
 
@@ -683,6 +709,26 @@ class SyncEngine:
     def is_fs_case_sensitive(self) -> bool:
         """Whether the local Dropbox directory lies on a case-sensitive file system."""
         return self._is_fs_case_sensitive
+
+    @property
+    def ignore_symlinks(self) -> bool:
+        """Whether local symlinks are silently skipped instead of raising sync errors."""
+        return self._ignore_symlinks
+
+    @ignore_symlinks.setter
+    def ignore_symlinks(self, value: bool) -> None:
+        value = bool(value)
+        with self.sync_lock:
+            self._ignore_symlinks = value
+            self.fs_events.ignore_symlinks = value
+            self._conf.set("sync", "ignore_symlinks", value)
+            if value:
+                with self._database_access():
+                    query = AndQuery(
+                        MatchQuery(SyncErrorEntry.direction, SyncDirection.Up),
+                        MatchQuery(SyncErrorEntry.type, "SymlinkError"),
+                    )
+                    self._sync_errors_table.delete(query)
 
     @property
     def database_path(self) -> str:
@@ -1187,7 +1233,21 @@ class SyncEngine:
             self._logger.debug("Could not load mignore rules: %s", err.strerror)
             spec = ""
 
-        self._mignore_rules = PathSpec.from_lines("gitwildmatch", spec.splitlines())
+        self._mignore_rules = PathSpec.from_lines("gitignore", spec.splitlines())
+
+    def _prune_mignored_upload_errors(self) -> None:
+        """Remove stored upload sync errors for paths now excluded by ``.mignore``."""
+        if len(self._mignore_rules.patterns) == 0:
+            return
+        with self._database_access():
+            entries = self._sync_errors_table.select(
+                MatchQuery(SyncErrorEntry.direction, SyncDirection.Up)
+            )
+            for entry in entries:
+                if self._is_mignore_path(
+                    entry.dbx_path, is_dir=isdir(entry.local_path)
+                ):
+                    self._sync_errors_table.delete_primary_key(entry.dbx_path_lower)
 
     # ==== Helper functions ============================================================
 
@@ -1936,6 +1996,13 @@ class SyncEngine:
         if len(sync_events) == 0:
             return results
 
+        # Auto-reload .mignore rules live when .mignore itself changes locally.
+        mignore_dbx_path = f"/{MIGNORE_FILE}"
+        if any(e.dbx_path_lower == mignore_dbx_path for e in sync_events):
+            self._logger.info("Reloading %s rules", MIGNORE_FILE)
+            self.load_mignore_file()
+            self._prune_mignored_upload_errors()
+
         # Sort all sync events into deleted, dir_moved and other. Discard items
         # which are excluded by mignore or the internal exclusion list. Deleted and
         # dir_moved events will never be nested (we have already combined such nested
@@ -1947,6 +2014,13 @@ class SyncEngine:
 
         for event in sync_events:
             if self.is_excluded(event.local_path) or self.is_mignore(event):
+                continue
+            if (
+                self._ignore_symlinks
+                and event.symlink_target is not None
+                and not event.is_deleted
+                and not self.get_local_rev(event.dbx_path_lower)
+            ):
                 continue
 
             if event.is_deleted:
@@ -3104,6 +3178,13 @@ class SyncEngine:
         )
         results.extend(res)
 
+        # Auto-reload .mignore rules live when .mignore changes remotely.
+        mignore_dbx_path = f"/{MIGNORE_FILE}"
+        if any(e.dbx_path_lower == mignore_dbx_path for e in results):
+            self._logger.info("Reloading %s rules after remote update", MIGNORE_FILE)
+            self.load_mignore_file()
+            self._prune_mignored_upload_errors()
+
         self._clean_history()
 
         return results
@@ -3200,15 +3281,16 @@ class SyncEngine:
 
         # Notify separately for each sync conflict.
         for event in events_conflict:
+            conflict_name = osp.basename(event.local_path)
 
-            def callback() -> None:
-                click.launch(event.local_path, locate=True)
+            def conflict_callback(path: str = event.local_path) -> None:
+                click.launch(path, locate=True)
 
             self.desktop_notifier.notify(
                 "Sync conflict",
-                f"Conflicting copy for {file_name}",
-                actions={"Show": callback},
-                on_click=callback,
+                f"Conflicting copy for {conflict_name}",
+                actions={"Show": conflict_callback},
+                on_click=conflict_callback,
             )
 
     def _display_name_for_account(self, dbid: str | None) -> str | None:
@@ -3840,6 +3922,8 @@ class SyncEngine:
                 except OSError:
                     continue
                 if not is_supported_item_mode(st.st_mode):
+                    continue
+                if self._ignore_symlinks and S_ISLNK(st.st_mode):
                     continue
                 dbx_path = self.to_dbx_path(entry.path)
                 if not self.is_excluded(entry.path) and not self._is_mignore_path(

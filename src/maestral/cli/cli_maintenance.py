@@ -6,7 +6,7 @@ import logging
 import os
 import textwrap
 from os import path as osp
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 from click.shell_completion import get_completion_class
@@ -413,8 +413,18 @@ def config_set(m: Maestral, key: str, value: str) -> None:
 
     default_value = DEFAULTS_CONFIG[section][key]
 
+    py_value: Any
     if isinstance(default_value, str):
         py_value = value
+    elif isinstance(default_value, bool) and value.lower() in (
+        "true",
+        "false",
+        "yes",
+        "no",
+        "1",
+        "0",
+    ):
+        py_value = value.lower() in ("true", "yes", "1")
     else:
         try:
             py_value = ast.literal_eval(value)

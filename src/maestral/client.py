@@ -152,7 +152,6 @@ class _DropboxSDK(Dropbox):
                 headers=headers,
                 data=body,
                 stream=False,
-                verify=True,
                 timeout=timeout,
             )
 
@@ -1127,7 +1126,7 @@ class DropboxClient:
                 with convert_api_errors():
                     res = self.dbx.files_delete_batch_check(async_job_id)
 
-                check_interval = round(len(chunk) / 100, 1)
+                check_interval = max(0.5, round(len(chunk) / 100, 1))
 
                 while res.is_in_progress():
                     time.sleep(check_interval)
@@ -1238,7 +1237,7 @@ class DropboxClient:
                     time.sleep(0.5)
                     res = self.dbx.files_create_folder_batch_check(async_job_id)
 
-                    check_interval = round(len(chunk) / 100, 1)
+                    check_interval = max(0.5, round(len(chunk) / 100, 1))
 
                     while res.is_in_progress():
                         time.sleep(check_interval)
@@ -1250,9 +1249,9 @@ class DropboxClient:
 
                     elif res.is_failed():
                         error = res.get_failed()
-                        if error.is_too_many_files():
+                        if error.is_too_many_files() and batch_size > 1:
                             res_list = self.make_dir_batch(
-                                chunk, round(batch_size / 2), autorename, force_async
+                                chunk, max(1, batch_size // 2), autorename, force_async
                             )
                             result_list.extend(res_list)
 

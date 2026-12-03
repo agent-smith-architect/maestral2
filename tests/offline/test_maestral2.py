@@ -6,14 +6,33 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from click.testing import CliRunner
 from dropbox import files
-from watchdog.events import DirCreatedEvent, FileCreatedEvent, FileModifiedEvent
+from watchdog.events import (
+    DirCreatedEvent,
+    FileCreatedEvent,
+    FileModifiedEvent,
+    FileMovedEvent,
+)
 
-from maestral.client import _DropboxSDK
+from maestral.cli import main as cli_main
+from maestral.cli.core import OrderedGroup
+from maestral.client import DropboxClient, _DropboxSDK
+from maestral.daemon import Start
 from maestral.errorhandling import get_session_lookup_error_msg
 from maestral.exceptions import DataCorruptionError, FileSizeError, SyncError
+from maestral.main import Maestral
+from maestral.models import (
+    ChangeType,
+    ItemType,
+    SyncDirection,
+    SyncErrorEntry,
+    SyncEvent,
+    SyncStatus,
+)
 from maestral.sync import SyncEngine
 from maestral.utils import get_newer_version
+from maestral.utils.integration import check_connection
 from maestral.utils.path import content_hash, delete, is_supported_item_mode, walk
 
 
@@ -185,3 +204,250 @@ def test_recursive_dir_created_ignore_includes_child_modified(sync: SyncEngine) 
 def test_get_newer_version_empty_releases() -> None:
     assert get_newer_version("2.0.0", []) is None
     assert get_newer_version("2.0.0", ["2.1.0a1"]) is None
+
+
+def test_max_parallel_downloads_uses_own_config_key(client: DropboxClient) -> None:
+    from maestral.config import MaestralConfig
+
+    conf = MaestralConfig(client.config_name)
+    conf.set("app", "max_parallel_uploads", 2)
+    conf.set("app", "max_parallel_downloads", 9)
+
+    engine = SyncEngine(client)
+    try:
+        assert engine._parallel_up_semaphore._value == 2
+        assert engine._parallel_down_semaphore._value == 9
+    finally:
+        engine._connection.close()
+
+
+def test_sqlite_wal_mode_and_corrupt_db_recovery(client: DropboxClient) -> None:
+    engine = SyncEngine(client)
+    db_path = engine.database_path
+    journal_mode = engine._connection.execute("PRAGMA journal_mode").fetchone()[0]
+    assert journal_mode.lower() == "wal"
+    engine._connection.close()
+
+    # Overwrite DB with corrupt bytes and verify SyncEngine recovers cleanly.
+    Path(db_path).write_bytes(b"not a valid sqlite database header" * 16)
+    recovered = SyncEngine(client)
+    try:
+        assert recovered._connection.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        recovered._connection.close()
+
+
+def test_batch_polling_never_sleeps_zero_and_guards_batch_size_one(
+    client: DropboxClient,
+) -> None:
+    async_job = Mock()
+    async_job.is_complete.return_value = False
+    async_job.is_async_job_id.return_value = True
+    async_job.get_async_job_id.return_value = "job-1"
+
+    in_progress = Mock()
+    in_progress.is_in_progress.return_value = True
+    in_progress.is_complete.return_value = False
+    in_progress.is_failed.return_value = False
+
+    failed = Mock()
+    failed.is_in_progress.return_value = False
+    failed.is_complete.return_value = False
+    failed.is_failed.return_value = True
+    failed_err = Mock()
+    failed_err.is_too_many_files.return_value = True
+    failed.get_failed.return_value = failed_err
+
+    fake_dbx = Mock()
+    fake_dbx.files_create_folder_batch.return_value = async_job
+    fake_dbx.files_create_folder_batch_check.side_effect = [in_progress, failed]
+    client._dbx = fake_dbx
+
+    sleep_calls: list[float] = []
+    with patch("maestral.client.time.sleep", side_effect=sleep_calls.append):
+        res = client.make_dir_batch(["/one"], batch_size=1)
+
+    assert res == []
+    assert all(interval >= 0.5 for interval in sleep_calls)
+
+
+def test_notify_user_conflict_callbacks_and_names(sync: SyncEngine) -> None:
+    notifier = Mock()
+    sync.desktop_notifier = notifier
+    sync.client._cached_account_info = Mock(account_id="dbid:1")
+
+    ev1 = SyncEvent(
+        direction=SyncDirection.Down,
+        item_type=ItemType.File,
+        change_type=ChangeType.Added,
+        status=SyncStatus.Conflict,
+        size=10,
+        completed=10,
+        sync_time=0.0,
+        dbx_path="/a.txt",
+        dbx_path_lower="/a.txt",
+        local_path="/tmp/a.txt",
+        change_dbid="dbid:1",
+    )
+    ev2 = SyncEvent(
+        direction=SyncDirection.Down,
+        item_type=ItemType.File,
+        change_type=ChangeType.Added,
+        status=SyncStatus.Conflict,
+        size=10,
+        completed=10,
+        sync_time=0.0,
+        dbx_path="/b.txt",
+        dbx_path_lower="/b.txt",
+        local_path="/tmp/b.txt",
+        change_dbid="dbid:1",
+    )
+
+    sync.notify_user([ev1, ev2])
+
+    conflict_calls = [
+        call for call in notifier.notify.call_args_list if call.args[0] == "Sync conflict"
+    ]
+    assert len(conflict_calls) == 2
+    assert conflict_calls[0].args[1] == "Conflicting copy for a.txt"
+    assert conflict_calls[1].args[1] == "Conflicting copy for b.txt"
+
+    launched: list[str] = []
+    with patch("maestral.sync.click.launch", side_effect=lambda p, locate=False: launched.append(p)):
+        conflict_calls[0].kwargs["on_click"]()
+        conflict_calls[1].kwargs["on_click"]()
+
+    assert launched == ["/tmp/a.txt", "/tmp/b.txt"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks only")
+def test_moved_symlink_reads_dest_path_target(sync: SyncEngine) -> None:
+    dbx_dir = Path(sync.dropbox_path)
+    target = dbx_dir / "target.txt"
+    target.write_text("hi", encoding="utf-8")
+    old_link = dbx_dir / "old_link"
+    new_link = dbx_dir / "new_link"
+    os.symlink(str(target), new_link)
+
+    ev = SyncEvent.from_file_system_event(
+        FileMovedEvent(str(old_link), str(new_link)), sync
+    )
+    assert ev.symlink_target == str(target)
+
+
+def test_check_connection_defaults_to_https() -> None:
+    with patch("maestral.utils.integration.requests.head") as head_mock:
+        assert check_connection("api.dropboxapi.com", timeout=3)
+    head_mock.assert_called_once_with("https://api.dropboxapi.com", timeout=3)
+
+
+def test_start_enum_has_uninitialized_and_ordered_group_isolated() -> None:
+    assert Start.Uninitialized.value == 3
+    g1 = OrderedGroup()
+    g2 = OrderedGroup()
+    assert g1.sections is not g2.sections
+
+
+def test_live_mignore_reload_and_error_pruning(sync: SyncEngine) -> None:
+    dbx_dir = Path(sync.dropbox_path)
+    mignore = dbx_dir / ".mignore"
+    mignore.write_text("ignored_dir/\n", encoding="utf-8")
+
+    # Seed an existing upload sync error for a path that the updated .mignore ignores.
+    with sync._database_access():
+        sync._sync_errors_table.save(
+            SyncErrorEntry(
+                dbx_path="/ignored_dir/file.txt",
+                dbx_path_lower="/ignored_dir/file.txt",
+                local_path=str(dbx_dir / "ignored_dir" / "file.txt"),
+                direction=SyncDirection.Up,
+                title="Err",
+                message="Err",
+                type="SyncError",
+            )
+        )
+
+    mignore_event = SyncEvent(
+        direction=SyncDirection.Up,
+        item_type=ItemType.File,
+        change_type=ChangeType.Modified,
+        status=SyncStatus.Queued,
+        size=12,
+        completed=0,
+        sync_time=0.0,
+        dbx_path="/.mignore",
+        dbx_path_lower="/.mignore",
+        local_path=str(mignore),
+    )
+    ignored_event = SyncEvent(
+        direction=SyncDirection.Up,
+        item_type=ItemType.File,
+        change_type=ChangeType.Added,
+        status=SyncStatus.Queued,
+        size=12,
+        completed=0,
+        sync_time=0.0,
+        dbx_path="/ignored_dir/new.txt",
+        dbx_path_lower="/ignored_dir/new.txt",
+        local_path=str(dbx_dir / "ignored_dir" / "new.txt"),
+    )
+
+    with patch.object(sync, "_create_remote_entry", return_value=mignore_event) as up_mock:
+        sync.apply_local_changes([mignore_event, ignored_event])
+
+    # Only /.mignore should be uploaded; /ignored_dir/new.txt is filtered by freshly reloaded rules.
+    assert up_mock.call_count == 1
+    assert up_mock.call_args.args[0].dbx_path_lower == "/.mignore"
+    assert sync._is_mignore_path("/ignored_dir/new.txt")
+    # Previously stored upload error under /ignored_dir/ was pruned automatically.
+    assert len(sync.upload_errors) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks only")
+def test_ignore_symlinks_setting_and_cli_bool_parsing(
+    m: Maestral, sync: SyncEngine
+) -> None:
+    dbx_dir = Path(sync.dropbox_path)
+    target = dbx_dir / "real.txt"
+    target.write_text("data", encoding="utf-8")
+    link = dbx_dir / "my_link"
+    os.symlink(str(target), link)
+
+    # Default is False: symlink is still seen in scan.
+    assert not sync.ignore_symlinks
+    assert "my_link" in {e.name for e in sync._scandir_with_ignore(dbx_dir)}
+
+    # Seed a SymlinkError in sync_errors table.
+    with sync._database_access():
+        sync._sync_errors_table.save(
+            SyncErrorEntry(
+                dbx_path="/my_link",
+                dbx_path_lower="/my_link",
+                local_path=str(link),
+                direction=SyncDirection.Up,
+                title="Cannot upload symlink",
+                message="Symlinks unsupported",
+                type="SymlinkError",
+            )
+        )
+
+    # Enabling ignore_symlinks skips symlinks in scan & events and prunes SymlinkError entries.
+    sync.ignore_symlinks = True
+    assert "my_link" not in {e.name for e in sync._scandir_with_ignore(dbx_dir)}
+    assert "real.txt" in {e.name for e in sync._scandir_with_ignore(dbx_dir)}
+    assert len(sync.upload_errors) == 0
+
+    sync.fs_events.disable()
+    sync.fs_events.enable()
+    sync.fs_events.on_any_event(FileCreatedEvent(str(link)))
+    assert sync.fs_events.local_file_event_queue.empty()
+
+    # CLI accepts lowercase boolean strings like "true"/"false".
+    runner = CliRunner()
+    res = runner.invoke(cli_main, ["config", "set", "ignore_symlinks", "true", "-c", m.config_name])
+    assert res.exit_code == 0, res.output
+    assert m.get_conf("sync", "ignore_symlinks") is True
+
+    res = runner.invoke(cli_main, ["config", "set", "ignore_symlinks", "false", "-c", m.config_name])
+    assert res.exit_code == 0, res.output
+    assert m.get_conf("sync", "ignore_symlinks") is False

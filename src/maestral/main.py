@@ -342,6 +342,8 @@ class Maestral:
         :param value: Config value. May be any type accepted by :obj:`ast.literal_eval`.
         """
         self._conf.set(section, name, value)
+        if section == "sync" and name == "ignore_symlinks":
+            self.sync.ignore_symlinks = bool(value)
 
     def get_conf(self, section: str, name: str) -> Any:
         """
@@ -777,7 +779,8 @@ class Maestral:
 
         if account_info.profile_photo_url:
             with convert_api_errors():
-                res = requests.get(account_info.profile_photo_url)
+                res = requests.get(account_info.profile_photo_url, timeout=15)
+                res.raise_for_status()
                 with open(self.account_profile_pic_path, "wb") as f:
                     f.write(res.content)
             return self.account_profile_pic_path

@@ -194,7 +194,9 @@ class ConfigName(click.ParamType[Any, Any]):
 class OrderedGroup(click.Group):
     """Click command group with customizable sections of help output."""
 
-    sections: dict[str, list[tuple[str, click.Command]]] = {}
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.sections: dict[str, list[tuple[str, click.Command]]] = {}
 
     def add_command(
         self, cmd: click.Command, name: str | None = None, section: str = ""

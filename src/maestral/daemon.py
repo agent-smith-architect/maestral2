@@ -16,13 +16,14 @@ import pickle
 import re
 import signal
 import struct
+import subprocess
 import sys
 import threading
 import time
 from pprint import pformat
 from shlex import quote
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ContextManager, Iterable
+from typing import TYPE_CHECKING, Any, ClassVar, ContextManager, Iterable
 
 # external imports
 import Pyro5
@@ -113,6 +114,7 @@ class Start(enum.Enum):
     Ok = 0
     AlreadyRunning = 1
     Failed = 2
+    Uninitialized = 3
 
 
 # ==== error serialization =============================================================
@@ -166,7 +168,7 @@ class Lock:
     :param path: Path of the lock file to use / create.
     """
 
-    _instances: dict[str, Lock] = {}
+    _instances: ClassVar[dict[str, Lock]] = {}
     _singleton_lock = threading.Lock()
 
     @classmethod
@@ -237,20 +239,20 @@ class Lock:
                 return self.pid
 
             try:
-                fh = open(self._external_lock.path, "a")
+                with open(self._external_lock.path, "a") as fh:
+                    if IS_MACOS:
+                        fmt = "qqihh"
+                        pid_index = 2
+                        flock = struct.pack(fmt, 0, 0, 0, fcntl.F_WRLCK, 0)
+                    else:
+                        fmt = "hhqqih"
+                        pid_index = 4
+                        flock = struct.pack(fmt, fcntl.F_WRLCK, 0, 0, 0, 0, 0)
+
+                    lockdata = fcntl.fcntl(fh.fileno(), fcntl.F_GETLK, flock)
             except OSError:
                 return None
 
-            if IS_MACOS:
-                fmt = "qqihh"
-                pid_index = 2
-                flock = struct.pack(fmt, 0, 0, 0, fcntl.F_WRLCK, 0)
-            else:
-                fmt = "hhqqih"
-                pid_index = 4
-                flock = struct.pack(fmt, fcntl.F_WRLCK, 0, 0, 0, 0, 0)
-
-            lockdata = fcntl.fcntl(fh.fileno(), fcntl.F_GETLK, flock)
             lockdata_list = struct.unpack(fmt, lockdata)
             pid = lockdata_list[pid_index]
 
@@ -405,20 +407,16 @@ def start_maestral_daemon(
 
     try:
         # ==== System integration ======================================================
-        # Integrate with CFRunLoop in macOS.
-        event_loop_policy: asyncio.AbstractEventLoopPolicy
+        # Integrate with CFRunLoop in macOS; avoid deprecated event loop policy API
+        # on Linux / Python 3.14+.
         if IS_MACOS:
             dlogger.debug("Integrating with CFEventLoop")
 
             from rubicon.objc.eventloop import EventLoopPolicy
 
-            event_loop_policy = EventLoopPolicy()
-
+            loop = EventLoopPolicy().new_event_loop()
         else:
-            event_loop_policy = asyncio.get_event_loop_policy()
-
-        # Get the default event loop.
-        loop = event_loop_policy.new_event_loop()
+            loop = asyncio.new_event_loop()
 
         # Notify systemd that we have started.
         if NOTIFY_SOCKET:
@@ -529,7 +527,13 @@ def start_maestral_daemon_process(
     env = os.environ.copy()
     env.update(ENV)
 
-    pid = os.spawnve(os.P_NOWAIT, sys.executable, [sys.executable, "-c", script], env)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        close_fds=True,
+        start_new_session=True,
+    )
+    pid = proc.pid
 
     try:
         wait_for_startup(config_name, timeout)

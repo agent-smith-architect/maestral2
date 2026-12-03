@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _DefaultsType = Dict[str, Dict[str, Any]]
 _T = TypeVar("_T")
+_DEFAULT_VERSION = Version("0.0.0")
 
 # =============================================================================
 # Auxiliary classes
@@ -107,7 +108,7 @@ class UserConfig(DefaultsConfig):
         path: str,
         defaults: _DefaultsType | None = None,
         load: bool = True,
-        version: Version = Version("0.0.0"),
+        version: Version = _DEFAULT_VERSION,
         backup: bool = False,
         remove_obsolete: bool = False,
     ) -> None:

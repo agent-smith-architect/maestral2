@@ -115,13 +115,17 @@ class AutoStartSystemd(AutoStartBase):
             self.service_config.write(f)
 
     def enable(self) -> None:
-        res = subprocess.run(["systemctl", "--user", "enable", self.service_name])
+        res = subprocess.run(
+            ["systemctl", "--user", "enable", self.service_name], check=False
+        )
 
         if res.returncode != 0:
             raise MaestralApiError("Could not enable autostart", str(res.stderr))
 
     def disable(self) -> None:
-        res = subprocess.run(["systemctl", "--user", "disable", self.service_name])
+        res = subprocess.run(
+            ["systemctl", "--user", "disable", self.service_name], check=False
+        )
 
         if res.returncode != 0:
             raise MaestralApiError("Could not disable autostart", str(res.stderr))
