@@ -44,41 +44,17 @@ or downloading a file if it already exists with the same content locally or in t
 
 ## Installation
 
-An app bundle is provided for macOS Catalina and higher and can be downloaded from the
-Releases tab. This app Bundle is also package as a Homebrew cask.
+Install the fork from this repository in a Python 3.14 or 3.15 environment. The Python distribution and command are both named `maestral`. The legacy Maestral Homebrew cask and PyPI release install the upstream application.
 
-On other platforms, you can download and install Maestral as a Python package from PyPI or
-as a Docker image from Docker Hub.
+### macOS menu bar
 
-For more detailed information on the installation, setup and system requirements, please
-check the [documentation](https://maestral.app/docs/installation).
+After installing the fork, build and open the [native menu-bar companion](macos/menubar/README.md) from this checkout. It uses the existing daemon and Dropbox profile.
 
-### Homebrew
-
-The official Maestral releases are also available as Homebrew casks. If you have
-[Homebrew](https://brew.sh) on your system, you can install using:
-
-```console
-$ brew install maestral
+```sh
+mamba run -n py15 python macos/menubar/install.py --login
 ```
 
-### Python package using PyPI
-
-Is is recommended to install Maestral inside a virtual environment as follows:
-
-```console
-$ python3 -m venv maestral-venv
-$ source maestral-venv/bin/activate
-(maestral-venv)$ python3 -m pip install --upgrade maestral
-```
-
-If you intend to use the graphical user interface, you also need to specify the GUI option
-during installation or upgrade. This will install the `maestral-qt` frontend and `PyQt5`
-on Linux and `maestral-cocoa` on macOS:
-
-```console
-(maestral-venv)$ python3 -m pip install --upgrade 'maestral[gui]'
-```
+On Linux, an installed `maestral-qt` frontend can be opened with `maestral gui`.
 
 ### Docker image
 
@@ -91,12 +67,7 @@ $ docker pull maestraldbx/maestral
 
 ## Usage
 
-Run `maestral gui` in the command line (or open the Maestral app on macOS) to start
-Maestral with a graphical user interface. On its first run, Maestral will guide you
-through linking and configuring your Dropbox and will then start syncing.
-
-<img src="https://raw.githubusercontent.com/SamSchott/maestral-dropbox/master/screenshots/macOS_dark.png" alt="screenshot macOS" width="840"/>
-<img src="https://raw.githubusercontent.com/SamSchott/maestral-dropbox/master/screenshots/Ubuntu.png" alt="screenshot Fedora" width="840"/>
+On macOS, start the sync daemon with `maestral start` and open Maestral2 from your Applications folder or with `maestral gui`. The first daemon start guides you through linking and configuring Dropbox if a linked profile is missing.
 
 ### Command line usage
 
@@ -104,7 +75,7 @@ After installation, Maestral will be available as a command line script by typin
 `maestral` in the command prompt. Type `maestral --help` to get a full list of available
 commands. The most important are:
 
-- `maestral gui`: Starts the Maestral GUI. Creates a sync daemon if not already running.
+- `maestral gui`: Starts a separately installed graphical frontend on supported platforms.
 - `maestral start|stop`: Starts or stops the Maestral sync daemon.
 - `maestral pause|resume`: Pauses or resumes syncing.
 - `maestral autostart -Y|-N`: Sets the daemon to start on log in.
