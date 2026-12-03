@@ -26,6 +26,8 @@ from ..constants import IS_LINUX
 from .hashing import DropboxContentHasher
 
 F_GETPATH = 50
+# Darwin sys/unistd.h. CPython does not include this key in os.pathconf_names.
+_DARWIN_PC_CASE_SENSITIVE = 11
 
 
 def _path_components(path: str) -> List[str]:
@@ -136,6 +138,16 @@ def is_fs_case_sensitive(path: str) -> bool:
     :param path: Path to check.
     :returns: Whether ``path`` lies on a partition with a case-sensitive file system.
     """
+    if platform.system() == "Darwin":
+        try:
+            sensitive = os.pathconf(path, _DARWIN_PC_CASE_SENSITIVE)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+        else:
+            if sensitive != -1:
+                return bool(sensitive)
+
     if path == osp.pathsep:
         raise ValueError(f"Cannot check '{osp.pathsep}'")
 

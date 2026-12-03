@@ -52,6 +52,21 @@ def test_get_existing_equivalent_paths(tmp_path):
     assert len(candidates) == 0
 
 
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_darwin_reads_volume_case_sensitivity(tmp_path, monkeypatch, sensitive):
+    path = str(tmp_path / "123")
+    os.mkdir(path)
+    monkeypatch.setattr("maestral.utils.path.platform.system", lambda: "Darwin")
+
+    def pathconf(target, key):
+        assert target == path
+        assert key == 11  # _PC_CASE_SENSITIVE on Darwin
+        return int(sensitive)
+
+    monkeypatch.setattr(os, "pathconf", pathconf)
+    assert is_fs_case_sensitive(path) is sensitive
+
+
 @pytest.mark.skipif(
     not is_fs_case_sensitive(get_home_dir()),
     reason="requires case-sensitive file system",
