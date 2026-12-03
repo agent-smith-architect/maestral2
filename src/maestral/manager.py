@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from functools import wraps
 from queue import Empty, Queue
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from threading import Event, RLock, Thread
 from typing import Any, Callable, Generic, Iterator, TypeVar
 
@@ -407,6 +407,20 @@ class SyncManager:
         account_info = self.sync.client.get_account_info()
         return self.sync.client.namespace_id != account_info.root_info.root_namespace_id
 
+    def _cleanup_empty_migration_dir(self, tmpdir: str) -> None:
+        """
+        Removes ``tmpdir`` ONLY if it is empty. If untransferred user files remain,
+        preserves ``tmpdir`` intact and logs its path for manual recovery.
+        """
+        try:
+            os.rmdir(tmpdir)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self._logger.error(
+                "Migration interrupted; preserved untransferred files in %r", tmpdir
+            )
+
     def _update_path_root(self) -> None:
         """
         Changes the layout of the local Dropbox folder if the user joins or leaves a
@@ -465,18 +479,24 @@ class SyncManager:
                 # by creating a temporary folder and renaming it after moving all
                 # personal items to prevent name conflicts where a folder has the same
                 # name as `root_info.home_path`.
-                tmpdir = TemporaryDirectory(dir=self.sync.dropbox_path)
+                tmpdir = mkdtemp(dir=self.sync.dropbox_path)
 
-                for entry in local_dropbox_dirlist:
-                    if entry.path != tmpdir.name:
-                        new_path = f"{tmpdir.name}/{entry.name}"
-                        self._logger.debug(
-                            "Moving to personal folder: %r → %r", entry.path, new_path
-                        )
-                        move(entry.path, new_path, raise_error=True)
+                try:
+                    for entry in local_dropbox_dirlist:
+                        if entry.path != tmpdir:
+                            new_path = f"{tmpdir}/{entry.name}"
+                            self._logger.debug(
+                                "Moving to personal folder: %r → %r",
+                                entry.path,
+                                new_path,
+                            )
+                            move(entry.path, new_path, raise_error=True)
 
-                self._logger.debug("Moving %r → %r", tmpdir.name, local_user_home_path)
-                os.rename(tmpdir.name, local_user_home_path)
+                    self._logger.debug("Moving %r → %r", tmpdir, local_user_home_path)
+                    os.rename(tmpdir, local_user_home_path)
+                except Exception:
+                    self._cleanup_empty_migration_dir(tmpdir)
+                    raise
 
                 # Migrate all excluded items.
                 self._logger.debug("Migrating excluded items")
@@ -503,22 +523,25 @@ class SyncManager:
                 # parent folder.
                 old_home_root = self.sync.dropbox_path + current_user_home_path
 
-                tmpdir = TemporaryDirectory(dir=self.sync.dropbox_path)
+                tmpdir = mkdtemp(dir=self.sync.dropbox_path)
 
                 try:
-                    os.rename(old_home_root, tmpdir.name)
-                except (FileNotFoundError, NotADirectoryError):
-                    # User folder does not (yet) exist.
-                    pass
-                else:
-                    for entry in list(os.scandir(tmpdir.name)):
-                        new_path = f"{self.sync.dropbox_path}/{entry.name}"
-                        move(entry.path, new_path, raise_error=True)
-                        self._logger.debug(
-                            "Moved to root folder: %r → %r", entry.path, new_path
-                        )
-
-                delete(tmpdir.name)
+                    try:
+                        os.rename(old_home_root, tmpdir)
+                    except (FileNotFoundError, NotADirectoryError):
+                        # User folder does not (yet) exist.
+                        pass
+                    else:
+                        for entry in list(os.scandir(tmpdir)):
+                            new_path = f"{self.sync.dropbox_path}/{entry.name}"
+                            move(entry.path, new_path, raise_error=True)
+                            self._logger.debug(
+                                "Moved to root folder: %r → %r", entry.path, new_path
+                            )
+                finally:
+                    # Only removes tmpdir when empty; preserves any untransferred
+                    # user files on mid-move failure.
+                    self._cleanup_empty_migration_dir(tmpdir)
 
                 # Migrate excluded items:
                 # Prune all teams folders from excluded list. Remove home folder

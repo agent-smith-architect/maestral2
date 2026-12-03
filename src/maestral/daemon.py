@@ -391,8 +391,9 @@ def start_maestral_daemon(
     # ==== Process and thread management ===========================================
 
     if threading.current_thread() is not threading.main_thread():
-        dlogger.error("Must run daemon in main thread")
-        return
+        msg = "Must run daemon in main thread"
+        dlogger.error(msg)
+        raise RuntimeError(msg)
 
     dlogger.debug("Environment:\n%s", pformat(os.environ.copy()))
 
@@ -405,6 +406,8 @@ def start_maestral_daemon(
         dlogger.error("Could not acquire lock, daemon is already running")
         return
 
+    maestral_daemon: Maestral | None = None
+    loop: asyncio.AbstractEventLoop | None = None
     try:
         # ==== System integration ======================================================
         # Integrate with CFRunLoop on macOS using RubiconEventLoop directly (avoids
@@ -491,12 +494,54 @@ def start_maestral_daemon(
             daemon.transportServer.housekeeper = None
 
     except Exception as exc:
-        dlogger.error(exc.args[0], exc_info=True)
+        err_msg = str(exc) or type(exc).__name__
+        dlogger.error(err_msg, exc_info=True)
+        raise
     finally:
         # Notify systemd that we are shutting down.
         sd_notifier.notify("STOPPING=1")
 
+        if maestral_daemon is not None:
+            maestral_daemon.close()
+        if loop is not None and not loop.is_closed():
+            loop.close()
+
         lock.release()
+
+
+def _spawn_detached_process(args: list[str], env: dict[str, str]) -> int:
+    """
+    Spawns a detached background process in a new session while preserving
+    ``close_fds=True`` semantics cleanly on both Linux and macOS, without leaving an
+    unwaited ``Popen`` handle or per-fd ``POSIX_SPAWN_CLOSE`` races (which fail with
+    ``EBADF`` on macOS non-inherited descriptors such as ``kqueue``).
+    """
+    r_fd, w_fd = os.pipe()
+    try:
+        launcher = (
+            "import os\n"
+            f"os.set_inheritable({w_fd}, False)\n"
+            f"pid = os.posix_spawn({args[0]!r}, {args!r}, os.environ)\n"
+            f"os.write({w_fd}, str(pid).encode())\n"
+        )
+        subprocess.run(
+            [sys.executable, "-S", "-c", launcher],
+            env=env,
+            close_fds=True,
+            pass_fds=(w_fd,),
+            start_new_session=True,
+            check=True,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        chunks: list[bytes] = []
+        while chunk := os.read(r_fd, 64):
+            chunks.append(chunk)
+        return int(b"".join(chunks).decode().strip())
+    finally:
+        if w_fd != -1:
+            os.close(w_fd)
+        os.close(r_fd)
 
 
 def start_maestral_daemon_process(
@@ -530,13 +575,7 @@ def start_maestral_daemon_process(
     env = os.environ.copy()
     env.update(ENV)
 
-    proc = subprocess.Popen(
-        [sys.executable, "-c", script],
-        env=env,
-        close_fds=True,
-        start_new_session=True,
-    )
-    pid = proc.pid
+    pid = _spawn_detached_process([sys.executable, "-c", script], env)
 
     try:
         wait_for_startup(config_name, timeout)
@@ -663,6 +702,8 @@ class MaestralProxy(ContextManager["MaestralProxy"]):
     def _disconnect(self) -> None:
         if isinstance(self._m, Proxy):
             self._m._pyroRelease()
+        else:
+            self._m.close()
 
     def __enter__(self) -> MaestralProxy:
         return self

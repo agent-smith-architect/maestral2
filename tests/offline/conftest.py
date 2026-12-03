@@ -20,6 +20,7 @@ def m():
     m = Maestral("test-config")
     m.log_level = logging.DEBUG
     yield m
+    m.close()
     remove_configuration(m.config_name)
 
 
@@ -40,6 +41,8 @@ def sync():
 
     observer.stop()
     observer.join()
+    sync.close()
+    sync.client.close()
 
     remove_configuration("test-config")
     delete(sync.dropbox_path)
@@ -47,7 +50,9 @@ def sync():
 
 @pytest.fixture
 def client():
-    yield DropboxClient("test-config", CredentialStorage("test-config"))
+    c = DropboxClient("test-config", CredentialStorage("test-config"))
+    yield c
+    c.close()
     remove_configuration("test-config")
 
 

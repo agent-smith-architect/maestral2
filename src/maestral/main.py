@@ -180,7 +180,7 @@ class Maestral:
         self._log_to_stderr = log_to_stderr
         self._root_logger = scoped_logger("maestral", self.config_name)
         self._root_logger.setLevel(min(self.log_level, logging.INFO))
-        self._root_logger.handlers.clear()
+        self._close_root_log_handlers()
         self._setup_logging_external()
         self._setup_logging_internal()
 
@@ -1478,6 +1478,21 @@ class Maestral:
             release_notes=update_release_notes,
         )
 
+    def _close_root_log_handlers(self) -> None:
+        for handler in list(self._root_logger.handlers):
+            self._root_logger.removeHandler(handler)
+            handler.close()
+
+    def close(self) -> None:
+        """Stops syncing and closes database, network, and log file handles."""
+        try:
+            self.stop_sync()
+        except Exception:
+            pass
+        self.sync.close()
+        self.client.close()
+        self._close_root_log_handlers()
+
     def shutdown_daemon(self) -> None:
         """
         Stop syncing and notify anyone monitoring ``shutdown_future`` that we are done.
@@ -1485,7 +1500,13 @@ class Maestral:
         self.stop_sync()
 
         if self.shutdown_future and self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self.shutdown_future.set_result, True)
+            future = self.shutdown_future
+
+            def _resolve_shutdown() -> None:
+                if not future.done():
+                    future.set_result(True)
+
+            self._loop.call_soon_threadsafe(_resolve_shutdown)
 
         self._logger.info("Shutting down")
 

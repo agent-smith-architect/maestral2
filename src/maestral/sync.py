@@ -643,6 +643,14 @@ class SyncEngine:
             pass
         self._db = Database(self._connection)
 
+    def close(self) -> None:
+        """Closes the underlying SQLite connection safely."""
+        with self._db_lock:
+            try:
+                self._connection.close()
+            except sqlite3.Error:
+                pass
+
     def _create_or_load_db(self) -> None:
         with self._database_access():
             self._index_table = Manager(self._db, IndexEntry)

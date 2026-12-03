@@ -339,6 +339,8 @@ class AutoStart:
             self._impl = AutoStartLaunchd(
                 f"{BUNDLE_ID}-daemon.{config_name}",
                 start_cmd,
+                KeepAlive={"SuccessfulExit": False},
+                ThrottleInterval=10,
                 EnvironmentVariables=ENV,
                 AssociatedBundleIdentifiers=BUNDLE_ID,
             )
@@ -357,6 +359,8 @@ class AutoStart:
                 service_dict={
                     "Type": "notify",
                     "WatchdogSec": "30",
+                    "Restart": "on-failure",
+                    "RestartSec": "10",
                     "ExecStop": " ".join(stop_cmd),
                     "ExecStopPost": f'/usr/bin/env bash -c "{notify_failure}"',
                     "Environment": " ".join(f"{k}={v}" for k, v in ENV.items()),

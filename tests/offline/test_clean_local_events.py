@@ -22,6 +22,8 @@ def sync():
 
     yield sync
 
+    sync.close()
+    sync.client.close()
     remove_configuration("test-config")
 
 

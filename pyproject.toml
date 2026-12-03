@@ -1,22 +1,23 @@
 [build-system]
-requires = ["setuptools>=61.2", "build"]
+requires = ["setuptools>=77.0.0", "build"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "2.1.1"
+version = "2.2.0"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
 maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE.txt"]
 description = "Maestral2 — actively maintained fork and continuation of Maestral, an open-source Dropbox client (Python 3.14+)."
 classifiers = [
-    "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Operating System :: Unix",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: 3 :: Only",
 ]
 urls = { Homepage = "https://github.com/agent-smith-architect/maestral2", Repository = "https://github.com/agent-smith-architect/maestral2", Upstream = "https://github.com/samschott/maestral" }

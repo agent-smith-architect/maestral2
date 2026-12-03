@@ -486,3 +486,261 @@ def test_credential_storage_logger_name(config_name: str) -> None:
 
     storage = CredentialStorage(config_name)
     assert storage._logger.name == f"{config_name}-maestral.keyring"
+
+
+def test_sync_engine_and_maestral_close_idempotent(client: DropboxClient) -> None:
+    engine = SyncEngine(client)
+    engine.close()
+    # Calling close() twice must remain safe and idempotent.
+    engine.close()
+
+    m = Maestral(client.config_name)
+    m.close()
+    assert len(m._root_logger.handlers) == 0
+
+
+def test_daemon_spawn_preserves_close_fds_and_detaches_session(
+    config_name: str, tmp_path: Path
+) -> None:
+    import selectors
+    import time
+
+    from maestral.daemon import _spawn_detached_process, start_maestral_daemon_process
+
+    with (
+        patch("maestral.daemon.is_running", return_value=False),
+        patch(
+            "maestral.daemon._spawn_detached_process", return_value=12345
+        ) as spawn_mock,
+        patch("maestral.daemon.wait_for_startup"),
+    ):
+        res = start_maestral_daemon_process(config_name, timeout=1)
+
+    assert res is Start.Ok
+    spawn_mock.assert_called_once()
+
+    # Verify a real detached spawn:
+    # 1. succeeds cleanly even when a selector fd (kqueue on macOS, epoll on Linux) is open,
+    # 2. closes an explicitly inheritable fd >= 3 before exec (close_fds=True semantics),
+    # 3. detaches the grandchild into a new session and returns its exact PID.
+    parent_sid = os.getsid(0)
+    result_file = tmp_path / "spawn_probe.txt"
+    selector = selectors.DefaultSelector()
+    r_fd, w_fd = os.pipe()
+    try:
+        os.set_inheritable(r_fd, True)
+        probe = (
+            "import os\n"
+            f"sid_ok = os.getsid(0) != {parent_sid}\n"
+            "try:\n"
+            f"    os.fstat({r_fd})\n"
+            "    fd_closed = False\n"
+            "except OSError:\n"
+            "    fd_closed = True\n"
+            f"with open({str(result_file)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(f'{os.getpid()}:{sid_ok}:{fd_closed}')\n"
+        )
+        child_pid = _spawn_detached_process(
+            [sys.executable, "-c", probe],
+            os.environ.copy(),
+        )
+        assert child_pid > 0
+
+        deadline = time.monotonic() + 10.0
+        content = ""
+        while time.monotonic() < deadline:
+            if result_file.is_file():
+                content = result_file.read_text(encoding="utf-8")
+                if content:
+                    break
+            time.sleep(0.02)
+
+        assert content == f"{child_pid}:True:True"
+    finally:
+        selector.close()
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_launchd_autostart_supervises_abnormal_exits_only(tmp_path: Path) -> None:
+    import plistlib
+
+    from maestral.autostart import AutoStart, SupportedImplementations
+
+    with (
+        patch(
+            "maestral.autostart.get_available_implementation",
+            return_value=SupportedImplementations.launchd,
+        ),
+        patch("maestral.autostart.get_home_dir", return_value=str(tmp_path)),
+    ):
+        autostart = AutoStart("maestral")
+        autostart.enable()
+        plist_path = (
+            tmp_path
+            / "Library"
+            / "LaunchAgents"
+            / "com.samschott.maestral-daemon.maestral.plist"
+        )
+        assert plist_path.is_file()
+        with open(plist_path, "rb") as fh:
+            plist = plistlib.load(fh)
+
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert plist["ThrottleInterval"] == 10
+
+
+def test_start_maestral_daemon_preserves_original_exception_and_nonzero_exit(
+    config_name: str,
+) -> None:
+    from maestral.daemon import maestral_lock, start_maestral_daemon
+
+    # Empty-args exception must NOT be replaced by IndexError; original instance must propagate.
+    empty_err = ValueError()
+
+    class FailingMaestral:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise empty_err
+
+    with patch("maestral.main.Maestral", FailingMaestral):
+        with pytest.raises(ValueError) as exc_info:
+            start_maestral_daemon(config_name)
+    assert exc_info.value is empty_err
+    assert not maestral_lock(config_name).locked()
+
+    # Foreground CLI must exit nonzero on fatal startup exception.
+    from maestral.daemon import CommunicationError
+
+    runner = CliRunner()
+    with (
+        patch(
+            "maestral.daemon.start_maestral_daemon", side_effect=RuntimeError("boom")
+        ),
+        patch(
+            "maestral.daemon.wait_for_startup",
+            side_effect=CommunicationError("daemon failed to start"),
+        ),
+    ):
+        result = runner.invoke(cli_main, ["start", "-f", "-c", config_name])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert str(result.exception) == "boom"
+
+
+def test_shutdown_daemon_is_idempotent_on_duplicate_signal(m: Maestral) -> None:
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    try:
+        future: asyncio.Future[bool] = loop.create_future()
+        m._loop = loop
+        m.shutdown_future = future
+
+        async def _trigger_twice() -> None:
+            m.shutdown_daemon()
+            m.shutdown_daemon()
+            await asyncio.sleep(0)
+
+        loop.run_until_complete(_trigger_twice())
+        assert future.done() and future.result() is True
+    finally:
+        loop.close()
+
+
+def test_migrate_path_root_preserves_untransferred_files_on_mid_move_failure(
+    m: Maestral, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from maestral.core import AccountType, FullAccount, TeamRootInfo, UserRootInfo
+    from maestral.utils.path import move as real_move
+
+    # --- Direction 1: team -> user ---
+    dbx_dir = tmp_path / "dbx_team_to_user"
+    home_dir = dbx_dir / "Alice"
+    home_dir.mkdir(parents=True)
+    (home_dir / "keep_a.txt").write_text("alpha", encoding="utf-8")
+    (home_dir / "keep_b.txt").write_text("beta", encoding="utf-8")
+    (home_dir / "keep_c.txt").write_text("gamma", encoding="utf-8")
+
+    m.sync.dropbox_path = str(dbx_dir)
+    m.set_state("account", "path_root_type", "team")
+    m.set_state("account", "path_root_nsid", "2")
+    m.set_state("account", "home_path", "/Alice")
+    m.cred_storage.save_creds("account_id", "token")
+    m.client.get_account_info = Mock(  # type: ignore[method-assign]
+        return_value=FullAccount(
+            account_id="",
+            display_name="",
+            email="",
+            profile_photo_url="",
+            email_verified=False,
+            disabled=False,
+            country=None,
+            locale="",
+            team=None,
+            team_member_id=None,
+            account_type=AccountType.Business,
+            root_info=UserRootInfo("1", "1"),
+        )
+    )
+
+    move_calls = 0
+
+    def fail_on_second_move(src: str, dst: str, **kwargs: object) -> object:
+        nonlocal move_calls
+        move_calls += 1
+        if move_calls == 2:
+            raise OSError("simulated mid-move failure")
+        return real_move(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        caplog.at_level("ERROR"),
+        patch("maestral.manager.move", side_effect=fail_on_second_move),
+        pytest.raises(OSError, match="simulated mid-move failure"),
+    ):
+        m.manager.check_and_update_path_root()
+
+    # All 3 user files must still exist somewhere under dbx_dir (1 moved + 2 preserved in tmpdir).
+    surviving = {p.name: p.read_text(encoding="utf-8") for p in dbx_dir.rglob("keep_*.txt")}
+    assert surviving == {"keep_a.txt": "alpha", "keep_b.txt": "beta", "keep_c.txt": "gamma"}
+    assert "preserved untransferred files" in caplog.text
+
+    # --- Direction 2: user -> team ---
+    dbx_dir2 = tmp_path / "dbx_user_to_team"
+    dbx_dir2.mkdir()
+    (dbx_dir2 / "doc_1.txt").write_text("one", encoding="utf-8")
+    (dbx_dir2 / "doc_2.txt").write_text("two", encoding="utf-8")
+
+    m.sync.dropbox_path = str(dbx_dir2)
+    m.set_state("account", "path_root_type", "user")
+    m.set_state("account", "path_root_nsid", "1")
+    m.set_state("account", "home_path", "")
+    m.client.get_account_info = Mock(  # type: ignore[method-assign]
+        return_value=FullAccount(
+            account_id="",
+            display_name="",
+            email="",
+            profile_photo_url="",
+            email_verified=False,
+            disabled=False,
+            country=None,
+            locale="",
+            team=None,
+            team_member_id=None,
+            account_type=AccountType.Business,
+            root_info=TeamRootInfo("2", "1", "/Alice"),
+        )
+    )
+
+    move_calls = 0
+    caplog.clear()
+    with (
+        caplog.at_level("ERROR"),
+        patch("maestral.manager.move", side_effect=fail_on_second_move),
+        pytest.raises(OSError, match="simulated mid-move failure"),
+    ):
+        m.manager.check_and_update_path_root()
+
+    surviving2 = {p.name: p.read_text(encoding="utf-8") for p in dbx_dir2.rglob("doc_*.txt")}
+    assert surviving2 == {"doc_1.txt": "one", "doc_2.txt": "two"}
+    assert "preserved untransferred files" in caplog.text
