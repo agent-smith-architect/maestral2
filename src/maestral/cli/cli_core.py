@@ -270,6 +270,19 @@ def gui(config_name: str) -> None:
     # Find all entry points for "maestral_gui" registered by other packages.
     gui_entry_points = entry_points(group="maestral_gui")
 
+    if not gui_entry_points and sys.platform == "darwin" and config_name == "maestral":
+        import subprocess
+        from pathlib import Path
+
+        app = Path.home() / "Applications" / "Maestral2.app"
+        if app.is_dir():
+            subprocess.run(["/usr/bin/open", "-g", str(app)], check=True)
+            return
+        raise CliException(
+            "Build the menu bar from the fork checkout with "
+            "'python macos/menubar/install.py --login'."
+        )
+
     if len(gui_entry_points) == 0:
         raise CliException(
             "No maestral GUI installed. Please run 'pip3 install maestral[gui]'."
