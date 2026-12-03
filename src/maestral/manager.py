@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import gc
+import json
 
 # system imports
 import os
@@ -12,7 +13,7 @@ import time
 from contextlib import contextmanager
 from functools import wraps
 from queue import Empty, Queue
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 from threading import Event, RLock, Thread
 from typing import Any, Callable, Generic, Iterator, TypeVar
 
@@ -39,12 +40,21 @@ from .logging import scoped_logger
 from .notify import MaestralDesktopNotifier
 from .sync import SyncEngine
 from .utils import removeprefix
+from .utils.appdirs import get_data_path
 from .utils.integration import check_connection, get_inotify_limits
-from .utils.path import delete, is_child, is_equal_or_child, move, normalize
+from .utils.path import (
+    delete,
+    is_child,
+    is_equal_or_child,
+    move,
+    normalize,
+    to_existing_unnormalized_path,
+)
 
 __all__ = ["SyncManager"]
 
 DROPBOX_API_HOSTNAME = "https://" + API_HOST
+_MIGRATION_DIR_PREFIX = ".maestral-migration-"
 
 
 P = ParamSpec("P")
@@ -137,6 +147,7 @@ class SyncManager:
         self.connection_check_interval = 10
         self.connected = False
         self._connection_helper_running = True
+        self._connection_helper_stop = Event()
         self.connection_helper = Thread(
             target=self.connection_monitor,
             name="maestral-connection-helper",
@@ -339,10 +350,35 @@ class SyncManager:
         self.sync.cancel_sync()
 
         if self.local_observer_thread:
-            self.local_observer_thread.stop()
+            observer = self.local_observer_thread
             self.local_observer_thread = None
+            observer.stop()
+            observer.join(timeout=2.0)
 
         self._logger.info(PAUSED)
+
+    @_with_lock
+    def close(self) -> None:
+        """Stops background helpers and active sync threads without extra pause logs."""
+        self._connection_helper_running = False
+        self._connection_helper_stop.set()
+
+        self.sync.fs_events.disable()
+        self.running.clear()
+        self.startup_completed.clear()
+        self.autostart.clear()
+
+        if self.sync.busy():
+            self.sync.cancel_sync()
+
+        if self.local_observer_thread:
+            observer = self.local_observer_thread
+            self.local_observer_thread = None
+            observer.stop()
+            observer.join(timeout=2.0)
+
+        if self.connection_helper.is_alive():
+            self.connection_helper.join(timeout=1.0)
 
     def reset_sync_state(self) -> None:
         """Resets all saved sync state. Settings are not affected."""
@@ -381,6 +417,8 @@ class SyncManager:
 
         :returns: Whether the path root was updated.
         """
+        self._assert_no_interrupted_migration()
+
         if self._needs_path_root_update():
             was_running = self.running.is_set()
             self.stop()
@@ -406,6 +444,87 @@ class SyncManager:
 
         account_info = self.sync.client.get_account_info()
         return self.sync.client.namespace_id != account_info.root_info.root_namespace_id
+
+    @property
+    def _migration_journal_path(self) -> str:
+        return get_data_path(
+            "maestral", f"{self.sync.config_name}.migration.json", create=False
+        )
+
+    def _write_migration_journal(self, payload: dict[str, Any]) -> None:
+        journal_path = self._migration_journal_path
+        parent = os.path.dirname(journal_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=parent, delete=False
+            ) as tmp:
+                tmp_path = tmp.name
+                json.dump(payload, tmp, ensure_ascii=False, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, journal_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _clear_migration_journal(self) -> None:
+        try:
+            os.unlink(self._migration_journal_path)
+        except FileNotFoundError:
+            pass
+
+    def _read_migration_journal(self) -> dict[str, Any] | None:
+        journal_path = self._migration_journal_path
+        if not os.path.exists(journal_path):
+            return None
+        try:
+            with open(journal_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _assert_no_interrupted_migration(
+        self, local_dropbox_dirlist: list[os.DirEntry[str]] | None = None
+    ) -> None:
+        existing_journal = self._read_migration_journal()
+        if local_dropbox_dirlist is None:
+            try:
+                local_dropbox_dirlist = list(os.scandir(self.sync.dropbox_path))
+            except (FileNotFoundError, NotADirectoryError):
+                local_dropbox_dirlist = []
+
+        interrupted_dirs = [
+            entry.path
+            for entry in local_dropbox_dirlist
+            if entry.name.startswith(_MIGRATION_DIR_PREFIX)
+        ]
+        if existing_journal is not None or interrupted_dirs:
+            details: list[str] = []
+            if interrupted_dirs:
+                dirs_str = ", ".join(repr(p) for p in sorted(interrupted_dirs))
+                details.append(f"Preserved staging folder(s): {dirs_str}.")
+            elif existing_journal and existing_journal.get("staging_dir"):
+                details.append(
+                    f"Last staging folder: {existing_journal['staging_dir']!r}."
+                )
+            if existing_journal is not None:
+                details.append(f"Recovery journal: {self._migration_journal_path!r}.")
+            details.append(
+                "Refusing to continue sync or repeat destructive migration steps. "
+                "Verify your local Dropbox files, remove the recovery marker/staging "
+                "folder, and rebuild the sync index if needed before resuming."
+            )
+            raise MaestralApiError(
+                "Previous folder migration was interrupted",
+                " ".join(details),
+            )
 
     def _cleanup_empty_migration_dir(self, tmpdir: str) -> None:
         """
@@ -466,6 +585,27 @@ class SyncManager:
             raise NoDropboxDirError(title, msg)
 
         with self.sync.sync_lock:
+            self._assert_no_interrupted_migration(local_dropbox_dirlist)
+
+            top_home_lower = normalize(
+                current_user_home_path.lstrip("/").split("/", 1)[0]
+            )
+            journal_payload: dict[str, Any] = {
+                "from_root_type": current_root_type,
+                "to_root_type": new_root_type,
+                "from_home_path": current_user_home_path,
+                "to_home_path": new_user_home_path,
+                "dropbox_path": self.sync.dropbox_path,
+                "staging_dir": None,
+            }
+            is_destructive_migration = (new_root_type, current_root_type) in {
+                ("team", "user"),
+                ("user", "team"),
+                ("team", "team"),
+            }
+            if is_destructive_migration:
+                self._write_migration_journal(journal_payload)
+
             if new_root_type == "team" and current_root_type == "user":
                 # User joined a team.
                 self._logger.info("User joined %s. Resyncing user files.", team_name)
@@ -479,7 +619,11 @@ class SyncManager:
                 # by creating a temporary folder and renaming it after moving all
                 # personal items to prevent name conflicts where a folder has the same
                 # name as `root_info.home_path`.
-                tmpdir = mkdtemp(dir=self.sync.dropbox_path)
+                tmpdir = mkdtemp(
+                    prefix=_MIGRATION_DIR_PREFIX, dir=self.sync.dropbox_path
+                )
+                journal_payload["staging_dir"] = tmpdir
+                self._write_migration_journal(journal_payload)
 
                 try:
                     for entry in local_dropbox_dirlist:
@@ -513,20 +657,25 @@ class SyncManager:
                         "Migrating user files and removing team folders",
                     )
 
-                # Remove all team folders.
+                # Remove all team folders (match home folder case/Unicode-insensitively).
                 for entry in local_dropbox_dirlist:
-                    if entry.name != current_user_home_path.lstrip("/"):
+                    if normalize(entry.name) != top_home_lower:
                         delete(entry.path, raise_error=True)
 
                 # Migrate user folders to local Dropbox root. We do this by renaming the
                 # user home to a temporary name and then moving its contents to the
                 # parent folder.
-                old_home_root = self.sync.dropbox_path + current_user_home_path
-
-                tmpdir = mkdtemp(dir=self.sync.dropbox_path)
+                tmpdir = mkdtemp(
+                    prefix=_MIGRATION_DIR_PREFIX, dir=self.sync.dropbox_path
+                )
+                journal_payload["staging_dir"] = tmpdir
+                self._write_migration_journal(journal_payload)
 
                 try:
                     try:
+                        old_home_root = to_existing_unnormalized_path(
+                            current_user_home_path, root=self.sync.dropbox_path
+                        )
                         os.rename(old_home_root, tmpdir)
                     except (FileNotFoundError, NotADirectoryError):
                         # User folder does not (yet) exist.
@@ -564,7 +713,7 @@ class SyncManager:
 
                 # Remove all team folders, leave user folder alone.
                 for entry in local_dropbox_dirlist:
-                    if entry.name != current_user_home_path.lstrip("/"):
+                    if normalize(entry.name) != top_home_lower:
                         delete(entry.path, raise_error=True)
                         self._logger.debug("Deleted team folder: %r", entry.path)
 
@@ -578,11 +727,13 @@ class SyncManager:
                     if is_equal_or_child(path, current_user_home_path_lower)
                 }
 
-            # Update path root of client.
+            # Update path root of client and reset index/cursors before clearing
+            # the recovery journal so a late crash cannot resume with a stale index.
             self.sync.client.update_path_root(root_info)
-
-            #  Trigger reindex.
             self.sync.reset_sync_state()
+
+            if is_destructive_migration:
+                self._clear_migration_journal()
 
     # ---- thread methods --------------------------------------------------------------
 
@@ -605,7 +756,7 @@ class SyncManager:
 
             self.connected = connected
 
-            time.sleep(self.connection_check_interval)
+            self._connection_helper_stop.wait(self.connection_check_interval)
 
     def download_worker(
         self,
@@ -803,7 +954,8 @@ class SyncManager:
 
     def __del__(self) -> None:
         try:
-            self.stop()
             self._connection_helper_running = False
+            self._connection_helper_stop.set()
+            self.stop()
         except Exception:
             pass

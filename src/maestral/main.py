@@ -177,37 +177,55 @@ class Maestral:
         self.cred_storage = CredentialStorage(self.config_name)
 
         # Set up logging.
+        self._shutting_down = False
         self._log_to_stderr = log_to_stderr
         self._root_logger = scoped_logger("maestral", self.config_name)
         self._root_logger.setLevel(min(self.log_level, logging.INFO))
         self._close_root_log_handlers()
-        self._setup_logging_external()
-        self._setup_logging_internal()
 
-        # Run update scripts after init of loggers and config / state.
-        self._check_and_run_post_update_scripts()
+        client: DropboxClient | None = None
+        sync: SyncEngine | None = None
+        manager: SyncManager | None = None
+        try:
+            self._setup_logging_external()
+            self._setup_logging_internal()
 
-        # Set up desktop notifier using event loop.
-        self._dn: MaestralDesktopNotifier | None = None
-        if self._loop:
-            self._dn = MaestralDesktopNotifier(self._config_name, self._loop)
+            # Run update scripts after init of loggers and config / state.
+            self._check_and_run_post_update_scripts()
 
-        # Set up sync infrastructure.
-        self.client = DropboxClient(
-            self.config_name,
-            self.cred_storage,
-            bandwidth_limit_up=self.bandwidth_limit_up,
-            bandwidth_limit_down=self.bandwidth_limit_down,
-        )
-        self.sync = SyncEngine(self.client, self._dn)
-        self.manager = SyncManager(self.sync, self._dn)
+            # Set up desktop notifier using event loop.
+            self._dn: MaestralDesktopNotifier | None = None
+            if self._loop:
+                self._dn = MaestralDesktopNotifier(self._config_name, self._loop)
 
-        # Create a future which will return once `shutdown_daemon` is called.
-        # This can be used by an event loop to wait until maestral has been stopped.
-        if shutdown_future and shutdown_future.get_loop() is not self._loop:
-            raise RuntimeError("'shutdown_future' must use the passed event loop.")
+            # Set up sync infrastructure.
+            client = DropboxClient(
+                self.config_name,
+                self.cred_storage,
+                bandwidth_limit_up=self.bandwidth_limit_up,
+                bandwidth_limit_down=self.bandwidth_limit_down,
+            )
+            self.client = client
+            sync = SyncEngine(self.client, self._dn)
+            self.sync = sync
+            manager = SyncManager(self.sync, self._dn)
+            self.manager = manager
 
-        self.shutdown_future = shutdown_future
+            # Create a future which will return once `shutdown_daemon` is called.
+            # This can be used by an event loop to wait until maestral has been stopped.
+            if shutdown_future and shutdown_future.get_loop() is not self._loop:
+                raise RuntimeError("'shutdown_future' must use the passed event loop.")
+
+            self.shutdown_future = shutdown_future
+        except Exception:
+            if manager is not None:
+                manager.close()
+            if sync is not None:
+                sync.close()
+            if client is not None:
+                client.close()
+            self._close_root_log_handlers()
+            raise
 
     @staticmethod
     def _check_system_compatibility() -> None:
@@ -1486,7 +1504,7 @@ class Maestral:
     def close(self) -> None:
         """Stops syncing and closes database, network, and log file handles."""
         try:
-            self.stop_sync()
+            self.manager.close()
         except Exception:
             pass
         self.sync.close()
@@ -1497,18 +1515,23 @@ class Maestral:
         """
         Stop syncing and notify anyone monitoring ``shutdown_future`` that we are done.
         """
-        self.stop_sync()
+        if self._shutting_down:
+            return
+        self._shutting_down = True
 
-        if self.shutdown_future and self._loop and self._loop.is_running():
-            future = self.shutdown_future
+        try:
+            self.stop_sync()
+        finally:
+            if self.shutdown_future and self._loop and self._loop.is_running():
+                future = self.shutdown_future
 
-            def _resolve_shutdown() -> None:
-                if not future.done():
-                    future.set_result(True)
+                def _resolve_shutdown() -> None:
+                    if not future.done():
+                        future.set_result(True)
 
-            self._loop.call_soon_threadsafe(_resolve_shutdown)
+                self._loop.call_soon_threadsafe(_resolve_shutdown)
 
-        self._logger.info("Shutting down")
+            self._logger.info("Shutting down")
 
     # ==== Verifiers ===================================================================
 

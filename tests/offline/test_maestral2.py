@@ -590,6 +590,70 @@ def test_launchd_autostart_supervises_abnormal_exits_only(tmp_path: Path) -> Non
     assert plist["KeepAlive"] == {"SuccessfulExit": False}
     assert plist["ThrottleInterval"] == 10
 
+    # Re-enabling over a stale legacy plist (no KeepAlive/ThrottleInterval, old binary)
+    # must atomically refresh it rather than returning early because the file exists.
+    with open(plist_path, "wb") as fh:
+        plistlib.dump(
+            {
+                "Label": "com.samschott.maestral-daemon.maestral",
+                "RunAtLoad": True,
+                "ProgramArguments": ["/legacy/bin/maestral", "start", "-f"],
+            },
+            fh,
+        )
+    with (
+        patch(
+            "maestral.autostart.get_available_implementation",
+            return_value=SupportedImplementations.launchd,
+        ),
+        patch("maestral.autostart.get_home_dir", return_value=str(tmp_path)),
+    ):
+        autostart_refresh = AutoStart("maestral")
+        assert autostart_refresh.enabled
+        autostart_refresh.enable()
+        with open(plist_path, "rb") as fh:
+            refreshed = plistlib.load(fh)
+
+    assert refreshed["KeepAlive"] == {"SuccessfulExit": False}
+    assert refreshed["ThrottleInterval"] == 10
+    assert refreshed["ProgramArguments"] != ["/legacy/bin/maestral", "start", "-f"]
+
+
+def test_systemd_autostart_does_not_write_unit_on_status_check(
+    tmp_path: Path,
+) -> None:
+    from maestral.autostart import AutoStart, SupportedImplementations
+
+    unit_path = tmp_path / "maestral-daemon@.service"
+    completed_ok = Mock(returncode=0, stdout="", stderr="")
+    with (
+        patch(
+            "maestral.autostart.get_available_implementation",
+            return_value=SupportedImplementations.systemd,
+        ),
+        patch("maestral.autostart.get_data_path", return_value=str(unit_path)),
+        patch("maestral.autostart.subprocess.call", return_value=1),
+        patch(
+            "maestral.autostart.subprocess.run", return_value=completed_ok
+        ) as run_mock,
+    ):
+        autostart = AutoStart("maestral")
+        assert not autostart.enabled
+        assert not unit_path.exists()
+
+        autostart.enable()
+        assert unit_path.is_file()
+        import configparser
+
+        parsed = configparser.ConfigParser(interpolation=None)
+        parsed.optionxform = str  # type: ignore[assignment]
+        parsed.read(unit_path, encoding="utf-8")
+        assert parsed["Service"]["Restart"] == "on-failure"
+        assert parsed["Service"]["RestartSec"] == "10"
+        cmds = [call.args[0] for call in run_mock.call_args_list]
+        assert ["systemctl", "--user", "daemon-reload"] in cmds
+        assert ["systemctl", "--user", "enable", "maestral-daemon@maestral.service"] in cmds
+
 
 def test_start_maestral_daemon_preserves_original_exception_and_nonzero_exit(
     config_name: str,
@@ -597,17 +661,32 @@ def test_start_maestral_daemon_preserves_original_exception_and_nonzero_exit(
     from maestral.daemon import maestral_lock, start_maestral_daemon
 
     # Empty-args exception must NOT be replaced by IndexError; original instance must propagate.
+    # Also verify READY=1 is NOT sent before Maestral initializes, and early log handlers close.
+    from maestral.logging import scoped_logger
+
     empty_err = ValueError()
 
     class FailingMaestral:
         def __init__(self, *args: object, **kwargs: object) -> None:
             raise empty_err
 
-    with patch("maestral.main.Maestral", FailingMaestral):
+    notify_calls: list[str] = []
+
+    class RecordingNotifier:
+        def notify(self, state: str) -> None:
+            notify_calls.append(state)
+
+    with (
+        patch("maestral.main.Maestral", FailingMaestral),
+        patch("maestral.daemon.SystemdNotifier", RecordingNotifier),
+    ):
         with pytest.raises(ValueError) as exc_info:
             start_maestral_daemon(config_name)
     assert exc_info.value is empty_err
     assert not maestral_lock(config_name).locked()
+    assert "READY=1" not in notify_calls
+    assert "STOPPING=1" in notify_calls
+    assert len(scoped_logger("maestral", config_name).handlers) == 0
 
     # Foreground CLI must exit nonzero on fatal startup exception.
     from maestral.daemon import CommunicationError
@@ -637,52 +716,122 @@ def test_shutdown_daemon_is_idempotent_on_duplicate_signal(m: Maestral) -> None:
         m._loop = loop
         m.shutdown_future = future
 
-        async def _trigger_twice() -> None:
-            m.shutdown_daemon()
-            m.shutdown_daemon()
-            await asyncio.sleep(0)
+        with patch.object(m, "stop_sync", wraps=m.stop_sync) as stop_mock:
 
-        loop.run_until_complete(_trigger_twice())
-        assert future.done() and future.result() is True
+            async def _trigger_twice() -> None:
+                m.shutdown_daemon()
+                m.shutdown_daemon()
+                await asyncio.sleep(0)
+
+            loop.run_until_complete(_trigger_twice())
+            assert future.done() and future.result() is True
+            stop_mock.assert_called_once()
+
+        # Even if stop_sync raises, shutdown_future must still resolve so SIGTERM never hangs.
+        m._shutting_down = False
+        future2: asyncio.Future[bool] = loop.create_future()
+        m.shutdown_future = future2
+        with patch.object(m, "stop_sync", side_effect=RuntimeError("stop failed")):
+
+            async def _trigger_failing_stop() -> None:
+                with pytest.raises(RuntimeError, match="stop failed"):
+                    m.shutdown_daemon()
+                await asyncio.sleep(0)
+
+            loop.run_until_complete(_trigger_failing_stop())
+            assert future2.done() and future2.result() is True
     finally:
         loop.close()
+
+
+def test_spawn_detached_process_does_not_hold_caller_stdio_pipes() -> None:
+    import subprocess
+
+    # Caller with captured stdout/stderr pipes must return promptly even while the
+    # detached grandchild stays alive briefly.
+    helper = (
+        "import os, sys; "
+        "from maestral.daemon import _spawn_detached_process; "
+        "pid = _spawn_detached_process([sys.executable, '-c', 'import time; time.sleep(1.5)'], os.environ.copy()); "
+        "print(pid)"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", helper],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert int(res.stdout.strip()) > 0
+
+
+def test_maestral_close_stops_connection_helper_promptly(config_name: str) -> None:
+    m = Maestral(config_name)
+    assert m.manager.connection_helper.is_alive()
+    m.close()
+    assert not m.manager.connection_helper.is_alive()
+
+
+def test_macos_to_existing_unnormalized_path_joins_custom_root(tmp_path: Path) -> None:
+    from maestral.utils.path import to_existing_unnormalized_path
+
+    captured: list[str] = []
+
+    def fake_macos_getpath(path: str) -> str:
+        captured.append(path)
+        return path
+
+    with (
+        patch("maestral.utils.path.platform.system", return_value="Darwin"),
+        patch(
+            "maestral.utils.path._macos_get_canonically_cased_path",
+            side_effect=fake_macos_getpath,
+        ),
+    ):
+        res = to_existing_unnormalized_path("/Alice", root=str(tmp_path))
+
+    assert res == str(tmp_path / "Alice")
+    assert captured == [str(tmp_path / "Alice")]
 
 
 def test_migrate_path_root_preserves_untransferred_files_on_mid_move_failure(
     m: Maestral, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     from maestral.core import AccountType, FullAccount, TeamRootInfo, UserRootInfo
+    from maestral.exceptions import MaestralApiError
     from maestral.utils.path import move as real_move
 
-    # --- Direction 1: team -> user ---
+    # --- Direction 1: team -> user (mid-move failure + second-instance retry) ---
     dbx_dir = tmp_path / "dbx_team_to_user"
     home_dir = dbx_dir / "Alice"
+    team_dir = dbx_dir / "TeamDocs"
     home_dir.mkdir(parents=True)
+    team_dir.mkdir(parents=True)
     (home_dir / "keep_a.txt").write_text("alpha", encoding="utf-8")
     (home_dir / "keep_b.txt").write_text("beta", encoding="utf-8")
     (home_dir / "keep_c.txt").write_text("gamma", encoding="utf-8")
+    (team_dir / "shared.txt").write_text("team", encoding="utf-8")
 
     m.sync.dropbox_path = str(dbx_dir)
     m.set_state("account", "path_root_type", "team")
     m.set_state("account", "path_root_nsid", "2")
     m.set_state("account", "home_path", "/Alice")
     m.cred_storage.save_creds("account_id", "token")
-    m.client.get_account_info = Mock(  # type: ignore[method-assign]
-        return_value=FullAccount(
-            account_id="",
-            display_name="",
-            email="",
-            profile_photo_url="",
-            email_verified=False,
-            disabled=False,
-            country=None,
-            locale="",
-            team=None,
-            team_member_id=None,
-            account_type=AccountType.Business,
-            root_info=UserRootInfo("1", "1"),
-        )
+    user_account = FullAccount(
+        account_id="",
+        display_name="",
+        email="",
+        profile_photo_url="",
+        email_verified=False,
+        disabled=False,
+        country=None,
+        locale="",
+        team=None,
+        team_member_id=None,
+        account_type=AccountType.Business,
+        root_info=UserRootInfo("1", "1"),
     )
+    m.client.get_account_info = Mock(return_value=user_account)  # type: ignore[method-assign]
 
     move_calls = 0
 
@@ -700,37 +849,201 @@ def test_migrate_path_root_preserves_untransferred_files_on_mid_move_failure(
     ):
         m.manager.check_and_update_path_root()
 
-    # All 3 user files must still exist somewhere under dbx_dir (1 moved + 2 preserved in tmpdir).
-    surviving = {p.name: p.read_text(encoding="utf-8") for p in dbx_dir.rglob("keep_*.txt")}
-    assert surviving == {"keep_a.txt": "alpha", "keep_b.txt": "beta", "keep_c.txt": "gamma"}
+    # All 3 user files must still exist somewhere under dbx_dir (1 moved + 2 preserved in staging).
+    surviving = {
+        p.name: p.read_text(encoding="utf-8") for p in dbx_dir.rglob("keep_*.txt")
+    }
+    assert surviving == {
+        "keep_a.txt": "alpha",
+        "keep_b.txt": "beta",
+        "keep_c.txt": "gamma",
+    }
     assert "preserved untransferred files" in caplog.text
+    assert os.path.isfile(m.manager._migration_journal_path)
 
-    # --- Direction 2: user -> team ---
+    # Simulate a genuine second OS process retrying the migration from fresh disk state:
+    # must refuse destructive cleanup and preserve ALL 3 user files (moved + staging).
+    import subprocess
+
+    retry_script = (
+        "from unittest.mock import Mock\n"
+        "from maestral.core import AccountType, FullAccount, UserRootInfo\n"
+        "from maestral.exceptions import MaestralApiError\n"
+        "from maestral.main import Maestral\n"
+        f"m2 = Maestral({m.config_name!r})\n"
+        "try:\n"
+        f"    m2.sync.dropbox_path = {str(dbx_dir)!r}\n"
+        "    m2.client.get_account_info = Mock(return_value=FullAccount(\n"
+        "        account_id='', display_name='', email='', profile_photo_url='',\n"
+        "        email_verified=False, disabled=False, country=None, locale='',\n"
+        "        team=None, team_member_id=None, account_type=AccountType.Business,\n"
+        "        root_info=UserRootInfo('1', '1'),\n"
+        "    ))\n"
+        "    try:\n"
+        "        m2.manager.check_and_update_path_root()\n"
+        "    except MaestralApiError as exc:\n"
+        "        assert 'interrupted' in exc.title.lower(), exc.title\n"
+        "    else:\n"
+        "        raise AssertionError('expected MaestralApiError on retry')\n"
+        "finally:\n"
+        "    m2.close()\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", retry_script],
+        env=os.environ.copy(),
+        check=True,
+        timeout=15,
+    )
+
+    surviving_after_retry = {
+        p.name: p.read_text(encoding="utf-8") for p in dbx_dir.rglob("keep_*.txt")
+    }
+    assert surviving_after_retry == surviving
+    m.manager._clear_migration_journal()
+
+    # --- Direction 1b: team -> user crash AFTER staging rmdir but BEFORE update_path_root ---
+    dbx_dir_post = tmp_path / "dbx_team_to_user_post_rmdir"
+    home_post = dbx_dir_post / "Alice"
+    home_post.mkdir(parents=True)
+    (home_post / "final_a.txt").write_text("one", encoding="utf-8")
+    (home_post / "final_b.txt").write_text("two", encoding="utf-8")
+
+    m.sync.dropbox_path = str(dbx_dir_post)
+    m.set_state("account", "path_root_type", "team")
+    m.set_state("account", "path_root_nsid", "2")
+    m.set_state("account", "home_path", "/Alice")
+    m.client.get_account_info = Mock(return_value=user_account)  # type: ignore[method-assign]
+    with (
+        patch.object(
+            m.client,
+            "update_path_root",
+            side_effect=RuntimeError("crash before state persist"),
+        ),
+        pytest.raises(RuntimeError, match="crash before state persist"),
+    ):
+        m.manager.check_and_update_path_root()
+
+    # Staging dir was emptied & removed, yet persistent journal still blocks destructive retry.
+    assert not list(dbx_dir_post.glob(".maestral-migration-*"))
+    assert os.path.isfile(m.manager._migration_journal_path)
+    m_retry2 = Maestral(m.config_name)
+    try:
+        m_retry2.sync.dropbox_path = str(dbx_dir_post)
+        m_retry2.client.get_account_info = Mock(return_value=user_account)  # type: ignore[method-assign]
+        with pytest.raises(MaestralApiError, match="interrupted"):
+            m_retry2.manager.check_and_update_path_root()
+    finally:
+        m_retry2.close()
+
+    assert (dbx_dir_post / "final_a.txt").read_text(encoding="utf-8") == "one"
+    assert (dbx_dir_post / "final_b.txt").read_text(encoding="utf-8") == "two"
+    m.manager._clear_migration_journal()
+
+    # --- Direction 1b2: namespace committed, but crash BEFORE reset_sync_state completes ---
+    # On restart, _needs_path_root_update() is False (namespace now matches), yet the
+    # outstanding recovery journal MUST still gate startup so we never sync with a stale index.
+    dbx_dir_late = tmp_path / "dbx_team_to_user_late_crash"
+    home_late = dbx_dir_late / "Alice"
+    home_late.mkdir(parents=True)
+    (home_late / "late_a.txt").write_text("late", encoding="utf-8")
+
+    m.sync.dropbox_path = str(dbx_dir_late)
+    m.set_state("account", "path_root_type", "team")
+    m.set_state("account", "path_root_nsid", "2")
+    m.set_state("account", "home_path", "/Alice")
+    m.client.get_account_info = Mock(return_value=user_account)  # type: ignore[method-assign]
+    with (
+        patch.object(
+            m.sync,
+            "reset_sync_state",
+            side_effect=RuntimeError("crash before index reset"),
+        ),
+        pytest.raises(RuntimeError, match="crash before index reset"),
+    ):
+        m.manager.check_and_update_path_root()
+
+    assert m.get_state("account", "path_root_nsid") == "1"
+    assert m.get_state("account", "path_root_type") == "user"
+    assert os.path.isfile(m.manager._migration_journal_path)
+
+    late_retry_script = (
+        "from unittest.mock import Mock\n"
+        "from maestral.core import AccountType, FullAccount, UserRootInfo\n"
+        "from maestral.exceptions import MaestralApiError\n"
+        "from maestral.main import Maestral\n"
+        f"m2 = Maestral({m.config_name!r})\n"
+        "try:\n"
+        f"    m2.sync.dropbox_path = {str(dbx_dir_late)!r}\n"
+        "    m2.client.get_account_info = Mock(return_value=FullAccount(\n"
+        "        account_id='', display_name='', email='', profile_photo_url='',\n"
+        "        email_verified=False, disabled=False, country=None, locale='',\n"
+        "        team=None, team_member_id=None, account_type=AccountType.Business,\n"
+        "        root_info=UserRootInfo('1', '1'),\n"
+        "    ))\n"
+        "    assert not m2.manager._needs_path_root_update()\n"
+        "    try:\n"
+        "        m2.manager.check_and_update_path_root()\n"
+        "    except MaestralApiError as exc:\n"
+        "        assert 'interrupted' in exc.title.lower(), exc.title\n"
+        "    else:\n"
+        "        raise AssertionError('expected MaestralApiError when journal remains')\n"
+        "finally:\n"
+        "    m2.close()\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", late_retry_script],
+        env=os.environ.copy(),
+        check=True,
+        timeout=15,
+    )
+    assert (dbx_dir_late / "late_a.txt").read_text(encoding="utf-8") == "late"
+    m.manager._clear_migration_journal()
+
+    # --- Direction 1c: team -> user with case-mismatched home directory on disk ---
+    dbx_dir_case = tmp_path / "dbx_team_to_user_case"
+    (dbx_dir_case / "alice").mkdir(parents=True)
+    (dbx_dir_case / "alice" / "personal.txt").write_text("mine", encoding="utf-8")
+    (dbx_dir_case / "TeamOnly").mkdir(parents=True)
+    (dbx_dir_case / "TeamOnly" / "shared.txt").write_text("team", encoding="utf-8")
+
+    m.sync.dropbox_path = str(dbx_dir_case)
+    m.set_state("account", "path_root_type", "team")
+    m.set_state("account", "path_root_nsid", "2")
+    m.set_state("account", "home_path", "/Alice")
+    m.client._namespace_id = "2"
+    m.client.get_account_info = Mock(return_value=user_account)  # type: ignore[method-assign]
+    assert m.manager.check_and_update_path_root() is True
+
+    assert (dbx_dir_case / "personal.txt").read_text(encoding="utf-8") == "mine"
+    assert not (dbx_dir_case / "TeamOnly").exists()
+    assert not os.path.exists(m.manager._migration_journal_path)
+
+    # --- Direction 2: user -> team (mid-move failure + second-instance retry) ---
     dbx_dir2 = tmp_path / "dbx_user_to_team"
     dbx_dir2.mkdir()
     (dbx_dir2 / "doc_1.txt").write_text("one", encoding="utf-8")
     (dbx_dir2 / "doc_2.txt").write_text("two", encoding="utf-8")
 
+    team_account = FullAccount(
+        account_id="",
+        display_name="",
+        email="",
+        profile_photo_url="",
+        email_verified=False,
+        disabled=False,
+        country=None,
+        locale="",
+        team=None,
+        team_member_id=None,
+        account_type=AccountType.Business,
+        root_info=TeamRootInfo("2", "1", "/Alice"),
+    )
     m.sync.dropbox_path = str(dbx_dir2)
     m.set_state("account", "path_root_type", "user")
     m.set_state("account", "path_root_nsid", "1")
     m.set_state("account", "home_path", "")
-    m.client.get_account_info = Mock(  # type: ignore[method-assign]
-        return_value=FullAccount(
-            account_id="",
-            display_name="",
-            email="",
-            profile_photo_url="",
-            email_verified=False,
-            disabled=False,
-            country=None,
-            locale="",
-            team=None,
-            team_member_id=None,
-            account_type=AccountType.Business,
-            root_info=TeamRootInfo("2", "1", "/Alice"),
-        )
-    )
+    m.client._namespace_id = "1"
+    m.client.get_account_info = Mock(return_value=team_account)  # type: ignore[method-assign]
 
     move_calls = 0
     caplog.clear()
@@ -741,6 +1054,26 @@ def test_migrate_path_root_preserves_untransferred_files_on_mid_move_failure(
     ):
         m.manager.check_and_update_path_root()
 
-    surviving2 = {p.name: p.read_text(encoding="utf-8") for p in dbx_dir2.rglob("doc_*.txt")}
+    surviving2 = {
+        p.name: p.read_text(encoding="utf-8") for p in dbx_dir2.rglob("doc_*.txt")
+    }
     assert surviving2 == {"doc_1.txt": "one", "doc_2.txt": "two"}
     assert "preserved untransferred files" in caplog.text
+    assert os.path.isfile(m.manager._migration_journal_path)
+
+    # Second-instance retry must refuse nesting the staging folder into /Alice.
+    m_retry3 = Maestral(m.config_name)
+    try:
+        m_retry3.sync.dropbox_path = str(dbx_dir2)
+        m_retry3.client.get_account_info = Mock(return_value=team_account)  # type: ignore[method-assign]
+        with pytest.raises(MaestralApiError, match="interrupted"):
+            m_retry3.manager.check_and_update_path_root()
+    finally:
+        m_retry3.close()
+
+    surviving2_after_retry = {
+        p.name: p.read_text(encoding="utf-8") for p in dbx_dir2.rglob("doc_*.txt")
+    }
+    assert surviving2_after_retry == surviving2
+    assert not (dbx_dir2 / "Alice").exists()
+    m.manager._clear_migration_journal()
