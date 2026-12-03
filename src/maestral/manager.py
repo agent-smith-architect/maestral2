@@ -503,7 +503,7 @@ class SyncManager:
         interrupted_dirs = [
             entry.path
             for entry in local_dropbox_dirlist
-            if entry.name.startswith(_MIGRATION_DIR_PREFIX)
+            if entry.name.startswith(_MIGRATION_DIR_PREFIX) and entry.is_dir(follow_symlinks=False)
         ]
         if existing_journal is not None or interrupted_dirs:
             details: list[str] = []
@@ -590,6 +590,28 @@ class SyncManager:
             top_home_lower = normalize(
                 current_user_home_path.lstrip("/").split("/", 1)[0]
             )
+            old_home_root = None
+            if current_root_type == "team" and new_root_type == "user":
+                try:
+                    old_home_root = to_existing_unnormalized_path(
+                        current_user_home_path, root=self.sync.dropbox_path
+                    )
+                except (FileNotFoundError, NotADirectoryError):
+                    # Earlier versions left no journal. A missing personal folder plus
+                    # unindexed files may be the result of a partly completed move.
+                    if local_dropbox_dirlist and (
+                        self.sync.get_index_entry(current_user_home_path_lower)
+                        or any(
+                            not self.sync.get_index_entry_for_local_path(entry.path)
+                            for entry in local_dropbox_dirlist
+                        )
+                    ):
+                        raise MaestralApiError(
+                            "Cannot identify personal files after leaving a team",
+                            "Your personal folder is missing. Back up the Dropbox folder "
+                            "and restore the personal folder before retrying the migration.",
+                        ) from None
+
             journal_payload: dict[str, Any] = {
                 "from_root_type": current_root_type,
                 "to_root_type": new_root_type,
@@ -672,15 +694,8 @@ class SyncManager:
                 self._write_migration_journal(journal_payload)
 
                 try:
-                    try:
-                        old_home_root = to_existing_unnormalized_path(
-                            current_user_home_path, root=self.sync.dropbox_path
-                        )
+                    if old_home_root is not None:
                         os.rename(old_home_root, tmpdir)
-                    except (FileNotFoundError, NotADirectoryError):
-                        # User folder does not (yet) exist.
-                        pass
-                    else:
                         for entry in list(os.scandir(tmpdir)):
                             new_path = f"{self.sync.dropbox_path}/{entry.name}"
                             move(entry.path, new_path, raise_error=True)

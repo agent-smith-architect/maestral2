@@ -477,7 +477,7 @@ def test_macos_get_canonically_cased_path_and_norm_func_forwarding(tmp_path: Pat
         resolved = _macos_get_canonically_cased_path("/Users/test/dir")
 
     assert resolved == "/Users/Test/Dir"
-    open_mock.assert_called_once_with("/Users/test/dir", os.O_RDONLY | os.O_NOFOLLOW)
+    open_mock.assert_called_once_with("/Users/test/dir", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     close_mock.assert_called_once_with(42)
 
 
@@ -1077,3 +1077,65 @@ def test_migrate_path_root_preserves_untransferred_files_on_mid_move_failure(
     assert surviving2_after_retry == surviving2
     assert not (dbx_dir2 / "Alice").exists()
     m.manager._clear_migration_journal()
+
+
+def test_launchd_refresh_preserves_local_options(tmp_path: Path) -> None:
+    import plistlib
+    from maestral.autostart import AutoStartLaunchd
+
+    with patch("maestral.autostart.get_home_dir", return_value=str(tmp_path)):
+        job = AutoStartLaunchd(
+            "test.refresh",
+            ["/new/maestral", "start"],
+            KeepAlive={"SuccessfulExit": False},
+            ThrottleInterval=10,
+            EnvironmentVariables={"LC_CTYPE": "UTF-8"},
+        )
+    path = Path(job.destination)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "test.refresh",
+                "Program": "/old/maestral",
+                "Disabled": True,
+                "ProgramArguments": ["/old/maestral"],
+                "ThrottleInterval": 30,
+                "EnvironmentVariables": {"LC_CTYPE": "old", "CUSTOM_SETTING": "yes"},
+                "StandardErrorPath": "/tmp/maestral.log",
+            }
+        )
+    )
+    job.enable()
+    result = plistlib.loads(path.read_bytes())
+    assert result["ProgramArguments"] == ["/new/maestral", "start"]
+    assert "Program" not in result and "Disabled" not in result
+    assert result["ThrottleInterval"] == 30
+    assert result["EnvironmentVariables"] == {"LC_CTYPE": "UTF-8", "CUSTOM_SETTING": "yes"}
+    assert result["StandardErrorPath"] == "/tmp/maestral.log"
+    assert result["KeepAlive"] == {"SuccessfulExit": False}
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_menu_starts_configured_login_job(loaded: bool, tmp_path: Path) -> None:
+    from macos.menubar import bridge
+
+    plist = tmp_path / "login.plist"
+    plist.touch()
+    label = "com.samschott.maestral-daemon.maestral"
+    domain = f"gui/{os.getuid()}"
+    with (
+        patch.object(bridge, "get_autostart_path", return_value=str(plist)),
+        patch.object(bridge, "_launchctl") as ctl,
+        patch.object(bridge, "wait_for_startup") as wait,
+        patch.object(bridge, "MaestralProxy", side_effect=bridge.CommunicationError),
+        patch.object(bridge, "is_running", return_value=False),
+    ):
+        ctl.side_effect = [Mock(returncode=int(not loaded)), Mock(returncode=0)]
+        bridge.main("status")
+        ctl.assert_not_called()
+        bridge.main("start")
+        assert ctl.call_args_list[0].args == ("print", f"{domain}/{label}")
+        expected = ("kickstart", f"{domain}/{label}") if loaded else ("bootstrap", domain, str(plist))
+        assert ctl.call_args_list[1].args == expected
+        wait.assert_called_once_with("maestral", timeout=10)

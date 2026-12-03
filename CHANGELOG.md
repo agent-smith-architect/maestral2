@@ -1,3 +1,14 @@
+## v2.2.1
+
+* The native macOS menu reads cached sync status without accessing Keychain. It
+  can start the configured login service and refreshes cleanly after an upgrade.
+* macOS uses the volume's case-sensitivity setting and can locate a personal
+  folder whose spelling differs on a case-sensitive disk.
+* Interrupted team-folder migrations preserve personal files across daemon
+  restarts. The error message identifies the recovery journal and staging folder.
+* Shutdown releases background workers and detached daemons release caller pipes.
+  Refreshing a macOS login job preserves locally configured log paths and throttling.
+
 ## v1.9.6
 
 #### Fixed:

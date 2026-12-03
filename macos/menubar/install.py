@@ -51,9 +51,13 @@ def main() -> None:
     if sys.platform != "darwin":
         cli.error("The menu bar requires macOS.")
     if app.exists():
-        with (app / "Contents/Info.plist").open("rb") as f:
-            if plistlib.load(f).get("CFBundleIdentifier") != bundle:
-                cli.error(f"{app} belongs to another application.")
+        try:
+            with (app / "Contents/Info.plist").open("rb") as f:
+                info = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+            cli.error(f"Cannot identify the existing app at {app}. Move it aside and retry. {exc}")
+        if not isinstance(info, dict) or info.get("CFBundleIdentifier") != bundle:
+            cli.error(f"{app} belongs to another application.")
 
     apps.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=apps) as tmp:

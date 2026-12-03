@@ -1,10 +1,11 @@
 import os
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from maestral.core import AccountType, FullAccount, TeamRootInfo, UserRootInfo
-from maestral.exceptions import NoDropboxDirError
+from maestral.exceptions import MaestralApiError, NoDropboxDirError
 from maestral.main import Maestral
 from maestral.utils.appdirs import get_home_dir
 from maestral.utils.path import delete, generate_cc_name
@@ -276,3 +277,26 @@ def test_migrate_path_root_error(m: Maestral) -> None:
 
     with pytest.raises(NoDropboxDirError):
         m.manager.check_and_update_path_root()
+
+
+def test_leave_team_with_unjournaled_partial_move(m: Maestral, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    root = tmp_path / "Dropbox"
+    staging = root / "tmp12345678"  # mkdtemp name from older versions
+    staging.mkdir(parents=True)
+    (root / "already-moved.txt").write_text("personal")
+    (staging / "pending.txt").write_text("also personal")
+    m.sync.dropbox_path = str(root)
+    m.set_state("account", "path_root_type", "team")
+    m.set_state("account", "path_root_nsid", "2")
+    m.set_state("account", "home_path", "/Alice")
+    fake_linked(m, replace(account_info, root_info=UserRootInfo("1", "1")))
+
+    with pytest.raises(MaestralApiError, match="personal folder is missing"):
+        m.manager.check_and_update_path_root()
+
+    assert (root / "already-moved.txt").read_text() == "personal"
+    assert (staging / "pending.txt").read_text() == "also personal"
+    assert m.get_state("account", "path_root_nsid") == "2"
+    assert not os.path.exists(m.manager._migration_journal_path)

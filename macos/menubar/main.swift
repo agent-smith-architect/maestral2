@@ -113,6 +113,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let next: SyncState
             do {
                 try process.run()
+                // Bound the entire request, including Python startup and local IPC.
+                let timeout = DispatchWorkItem {
+                    if process.isRunning { process.terminate() }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45, execute: timeout)
+                defer { timeout.cancel() }
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else {

@@ -237,7 +237,7 @@ def get_existing_equivalent_paths(
 def _macos_get_canonically_cased_path(path: str) -> str:
     # Use fcntl F_GETPATH on an O_NOFOLLOW fd so both regular files and directories
     # resolve directly without falling back to a directory walk.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         fs_path = fcntl.fcntl(fd, F_GETPATH, b"\x00" * 1024)
     finally:
@@ -275,10 +275,8 @@ def to_existing_unnormalized_path(
         full_path = osp.join(root, rel_path) if rel_path else root
         try:
             return _macos_get_canonically_cased_path(full_path)
-        except FileNotFoundError:
-            raise
         except OSError:
-            # Fall back to cross-platform method.
+            # An exact spelling can be missing on a case-sensitive macOS volume.
             pass
 
     candidates = get_existing_equivalent_paths(path, root, norm_func)

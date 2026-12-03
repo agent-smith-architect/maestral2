@@ -8,4 +8,4 @@ mamba run -n py15 python macos/menubar/install.py --login
 
 This installs `~/Applications/Maestral2.app` and opens it at login. The menu displays the default profile's status and sync issue count, starts a stopped login service, pauses and resumes syncing, and opens the configured Dropbox folder or sync log. If you quit the menu, the separate sync daemon continues running. Reopen the app in Finder to restore the menu.
 
-Set up the default `maestral` profile and enable daemon autostart with `maestral autostart -Y`. The menu connects to that daemon over its local socket. When you move the Python environment or upgrade the companion, rerun the installer with the desired interpreter.
+Set up the default `maestral` profile and enable daemon autostart with `maestral autostart -Y`. Select **Start Sync Service** to load a newly enabled login job immediately. The menu connects to the daemon over its local socket. When you move the Python environment or upgrade the companion, rerun the installer with the desired interpreter.

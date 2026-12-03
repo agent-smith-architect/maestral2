@@ -195,7 +195,7 @@ class AutoStartLaunchd(AutoStartBase):
         self.path = osp.join(get_home_dir(), "Library", "LaunchAgents")
         self.destination = osp.join(self.path, filename)
 
-        self.plist_dict = {
+        self.plist_dict: dict[str, Any] = {
             "Label": launchd_id,
             "ProcessType": "Interactive",
             "RunAtLoad": True,
@@ -205,8 +205,31 @@ class AutoStartLaunchd(AutoStartBase):
         self.plist_dict.update(kwargs)
 
     def enable(self) -> None:
-        data = plistlib.dumps(self.plist_dict, sort_keys=False)
-        _write_file_atomic(self.destination, data)
+        try:
+            with open(self.destination, "rb") as f:
+                previous = plistlib.load(f)
+        except FileNotFoundError:
+            previous = {}
+        except plistlib.InvalidFileException as exc:
+            raise MaestralApiError("Could not refresh autostart", "Unreadable launchd settings.") from exc
+        if not isinstance(previous, dict) or (
+            previous and previous.get("Label") != self.plist_dict["Label"]
+        ):
+            raise MaestralApiError("Could not refresh autostart", "Unexpected launchd job label.")
+
+        # Refresh the executable and supervision policy. Retain local log paths,
+        # environment additions and the chosen restart interval.
+        previous.pop("Program", None)
+        previous.pop("Disabled", None)
+        config = {**previous, **self.plist_dict}
+        if "EnvironmentVariables" in previous:
+            config["EnvironmentVariables"] = {
+                **previous["EnvironmentVariables"],
+                **self.plist_dict.get("EnvironmentVariables", {}),
+            }
+        if "ThrottleInterval" in previous:
+            config["ThrottleInterval"] = previous["ThrottleInterval"]
+        _write_file_atomic(self.destination, plistlib.dumps(config, sort_keys=False))
 
     def disable(self) -> None:
         try:
@@ -384,7 +407,7 @@ class AutoStart:
                 KeepAlive={"SuccessfulExit": False},
                 ThrottleInterval=10,
                 EnvironmentVariables=ENV,
-                AssociatedBundleIdentifiers=BUNDLE_ID,
+                AssociatedBundleIdentifiers=[BUNDLE_ID if FROZEN else "org.maestral2.menubar"],
             )
 
         elif self.implementation == SupportedImplementations.systemd:

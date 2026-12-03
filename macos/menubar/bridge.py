@@ -13,12 +13,19 @@ from maestral.daemon import CommunicationError, MaestralProxy, is_running, wait_
 from maestral.utils.appdirs import get_autostart_path, get_conf_path, get_log_path
 
 
+def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/bin/launchctl", *args], check=False, capture_output=True, text=True, timeout=10
+    )
+
+
 def main(action: str) -> None:
     pyro_config.COMMTIMEOUT = 20
     profile = "maestral"
     label = f"{BUNDLE_ID}-daemon.{profile}"
     job = f"gui/{os.getuid()}/{label}"
-    has_login_agent = os.path.isfile(get_autostart_path(f"{label}.plist", create=False))
+    agent_path = get_autostart_path(f"{label}.plist", create=False)
+    has_login_agent = os.path.isfile(agent_path)
     log_path = get_log_path("maestral", f"{profile}.log", create=False)
     result = {
         "status": "Sync service offline",
@@ -30,7 +37,12 @@ def main(action: str) -> None:
             if not has_login_agent:
                 raise RuntimeError("Enable daemon start on login for this profile first.")
             # A service the user stopped remains stopped until they select Start.
-            subprocess.run(["/bin/launchctl", "kickstart", job], check=True, capture_output=True, timeout=10)
+            if _launchctl("print", job).returncode:
+                started = _launchctl("bootstrap", f"gui/{os.getuid()}", agent_path)
+            else:
+                started = _launchctl("kickstart", job)
+            if started.returncode:
+                raise RuntimeError(started.stderr.strip() or "launchd could not start the sync service.")
             wait_for_startup(profile, timeout=10)
             action = "status"
         with MaestralProxy(profile, fallback=False) as daemon:
@@ -60,17 +72,7 @@ def main(action: str) -> None:
         if is_running(profile):
             result["status"] = "Waiting for sync service"
         elif has_login_agent:
-            try:
-                job_status = subprocess.run(
-                    ["/bin/launchctl", "print", job],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
-                result["canStart"] = job_status.returncode == 0
-            except OSError, subprocess.TimeoutExpired:
-                result["canStart"] = False
+            result["canStart"] = True
         # The live daemon owns its config. Read the saved path without instantiating
         # UserConfig, whose initializer can write changes back to disk.
         config = configparser.ConfigParser(interpolation=None)
