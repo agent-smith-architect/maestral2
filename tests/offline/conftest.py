@@ -3,6 +3,7 @@ import os
 import os.path as osp
 
 import pytest
+from keyrings.alt.file import PlaintextKeyring
 
 from maestral.client import DropboxClient
 from maestral.config import list_configs, remove_configuration
@@ -13,6 +14,13 @@ from maestral.main import Maestral
 from maestral.sync import SyncEngine
 from maestral.utils.appdirs import get_home_dir
 from maestral.utils.path import delete
+
+
+@pytest.fixture(autouse=True)
+def isolated_keyring(tmp_path, monkeypatch):
+    """Keep synthetic tokens out of the user's login keychain and other OS stores."""
+    monkeypatch.setattr(PlaintextKeyring, "file_path", str(tmp_path / "test-keyring.cfg"))
+    monkeypatch.setattr("keyring.backend.get_all_keyring", lambda: [PlaintextKeyring()])
 
 
 @pytest.fixture
