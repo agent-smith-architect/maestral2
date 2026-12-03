@@ -8,6 +8,8 @@ on:
 
 jobs:
   dockerhub-repo-description:
+    # This workflow targets the upstream project's release infrastructure.
+    if: github.repository == 'samschott/maestral'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

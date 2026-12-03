@@ -1,0 +1,27 @@
+package:
+  name: desktop-notifier
+  version: 6.3.0
+source:
+  url: https://files.pythonhosted.org/packages/7a/a0/5b8596c9c2a630418d31cf67a56e96db5066b49c6a37f4fd4ec94cf30b59/desktop_notifier-6.3.0.tar.gz
+  sha256: 51d3bee6d738b1d8f36423040f2c529df8393b07dbf2079b319aff8cc6c07450
+build:
+  skip: not osx
+  number: 1
+  string: py315_1
+  script: python -m pip install --no-index --no-build-isolation --no-deps .
+requirements:
+  host:
+    - python 3.15.*
+    - pip
+    - setuptools >=77
+    - wheel
+  run:
+    - python 3.15.*
+    - bidict >=0.24.1
+    - packaging
+    - immutabledict
+    - rubicon-objc >=0.5.7
+about:
+  license: MIT
+  license_file: LICENSE
+  homepage: https://github.com/samschott/desktop-notifier

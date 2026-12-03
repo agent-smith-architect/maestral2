@@ -6,6 +6,8 @@ on:
 
 jobs:
   generate_appcast:
+    # This workflow targets the upstream project's release infrastructure.
+    if: github.repository == 'samschott/maestral'
     runs-on: macos-latest
     steps:
       - name: Checkout website

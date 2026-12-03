@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "2.2.0"
+version = "2.2.1"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
 maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
 license = "MIT"
@@ -49,7 +49,6 @@ content-type = "text/markdown"
 [project.optional-dependencies]
 gui = [
     "maestral-qt>=1.9.7.dev0;sys_platform=='linux'",
-    "maestral-cocoa>=1.9.7.dev0;sys_platform=='darwin'",
 ]
 syslog = ["systemd-python"]
 lint = [

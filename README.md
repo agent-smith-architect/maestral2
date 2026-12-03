@@ -46,6 +46,20 @@ or downloading a file if it already exists with the same content locally or in t
 
 Install the fork from this repository in a Python 3.14 or 3.15 environment. The Python distribution and command are both named `maestral`. The legacy Maestral Homebrew cask and PyPI release install the upstream application.
 
+### Apple Silicon with mamba
+
+From a clean checkout of the desired tag, build both macOS packages into a local channel. Keep the channel outside the checkout. Use the same channel when upgrading the runtime.
+
+```sh
+mamba create -y -n maestral-build --override-channels -c conda-forge rattler-build
+channel="$HOME/.local/share/maestral2/channel"
+mamba run -n maestral-build rattler-build build -r packaging/desktop-notifier -c conda-forge --output-dir "$channel"
+mamba run -n maestral-build rattler-build build -r packaging/maestral2 -c conda-forge --output-dir "$channel"
+mamba create -y -n py15 --override-channels -c "file://$channel" -c conda-forge python=3.15 maestral2
+```
+
+If `py15` already exists, use `mamba install -n py15 --override-channels -c "file://$channel" -c conda-forge maestral2`.
+
 ### macOS menu bar
 
 After installing the fork, build and open the [native menu-bar companion](macos/menubar/README.md) from this checkout. It uses the existing daemon and Dropbox profile.
@@ -55,15 +69,6 @@ mamba run -n py15 python macos/menubar/install.py --login
 ```
 
 On Linux, an installed `maestral-qt` frontend can be opened with `maestral gui`.
-
-### Docker image
-
-A Docker image is available for x86, arm/v7 (32bit) and arm64 platforms and can be
-installed with:
-
-```colsole
-$ docker pull maestraldbx/maestral
-```
 
 ## Usage
 
@@ -87,7 +92,7 @@ commands. The most important are:
 
 Maestral supports syncing multiple Dropbox accounts by running multiple instances
 with different configuration files. This needs to be configured from the command
-line by passing the option `--config-name` to `maestral start` or `maestral gui`.
+line by passing the option `--config-name` to `maestral start`. The native macOS menu controls the default `maestral` profile.
 Maestral will then select an existing config with the given name or create a new one.
 For example:
 
@@ -130,13 +135,10 @@ Relevant resources are:
 [CONTRIBUTING.md](CONTRIBUTING.md) contains detailed information on the expected code
 style and test format.
 
-If you are using the macOS app bundle, please consider sponsoring the project with £1 per
-month to offset the cost of an Apple Developer account to sign and notarize the bundle.
-
 ## System requirements
 
-- macOS 10.15 Catalina or higher or Linux
-- Python 3.7 or higher
+- macOS or Linux with Python 3.14 or 3.15
+- The native macOS menu requires AppKit system symbols (macOS 11 or newer) and the Xcode Command Line Tools to compile it.
 - For the system tray icon on Linux:
   - [gnome-shell-extension-appindicator](https://github.com/ubuntu/gnome-shell-extension-appindicator)
     on Gnome 3.26 and higher
