@@ -10,20 +10,25 @@ from Pyro5 import config as pyro_config
 
 from maestral.constants import BUNDLE_ID
 from maestral.daemon import CommunicationError, MaestralProxy, is_running, wait_for_startup
-from maestral.utils.appdirs import get_conf_path, get_log_path
+from maestral.utils.appdirs import get_autostart_path, get_conf_path, get_log_path
 
 
 def main(action: str) -> None:
     pyro_config.COMMTIMEOUT = 20
     profile = "maestral"
-    job = f"gui/{os.getuid()}/{BUNDLE_ID}-daemon.{profile}"
+    label = f"{BUNDLE_ID}-daemon.{profile}"
+    job = f"gui/{os.getuid()}/{label}"
+    has_login_agent = os.path.isfile(get_autostart_path(f"{label}.plist", create=False))
+    log_path = get_log_path("maestral", f"{profile}.log", create=False)
     result = {
         "status": "Sync service offline",
         "folder": "",
-        "log": get_log_path("maestral", f"{profile}.log", create=False),
+        "log": log_path if os.path.isfile(log_path) else "",
     }
     try:
         if action == "start":
+            if not has_login_agent:
+                raise RuntimeError("Enable daemon start on login for this profile first.")
             # A service the user stopped remains stopped until they select Start.
             subprocess.run(["/bin/launchctl", "kickstart", job], check=True, capture_output=True, timeout=10)
             wait_for_startup(profile, timeout=10)
@@ -37,7 +42,10 @@ def main(action: str) -> None:
             elif action != "status":
                 raise ValueError(f"Unknown action: {action}")
 
-            state = daemon.get_status_summary()
+            try:
+                state = daemon.get_status_summary()
+            except AttributeError as exc:
+                raise RuntimeError("Update and restart the sync service to connect this menu.") from exc
             folder = state["folder"]
             has_folder = bool(folder) and os.path.isdir(folder)
             result.update(
@@ -51,7 +59,7 @@ def main(action: str) -> None:
     except CommunicationError:
         if is_running(profile):
             result["status"] = "Waiting for sync service"
-        else:
+        elif has_login_agent:
             try:
                 job_status = subprocess.run(
                     ["/bin/launchctl", "print", job],
