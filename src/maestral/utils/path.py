@@ -223,9 +223,13 @@ def get_existing_equivalent_paths(
 
 
 def _macos_get_canonically_cased_path(path: str) -> str:
-    # Use fcntl to get FS path, there can only be one.
-    with open(path, opener=opener_no_symlink) as fd:
-        fs_path = fcntl.fcntl(fd.fileno(), F_GETPATH, b"\x00" * 1024)
+    # Use fcntl F_GETPATH on an O_NOFOLLOW fd so both regular files and directories
+    # resolve directly without falling back to a directory walk.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fs_path = fcntl.fcntl(fd, F_GETPATH, b"\x00" * 1024)
+    finally:
+        os.close(fd)
     return os.fsdecode(fs_path.strip(b"\x00"))
 
 
@@ -263,7 +267,7 @@ def to_existing_unnormalized_path(
             # Fall back to cross-platform method.
             pass
 
-    candidates = get_existing_equivalent_paths(path, root)
+    candidates = get_existing_equivalent_paths(path, root, norm_func)
 
     if len(candidates) == 0:
         raise FileNotFoundError(f'No matches with different casing found in "{root}"')

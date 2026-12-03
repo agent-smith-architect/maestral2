@@ -7,7 +7,7 @@
 Upstream `samschott/maestral` has been archived and is no longer maintained. **Maestral2** continues active maintenance and modernization with focus on:
 
 - **Python 3.14+** and modern dependencies (including latest `dropbox>=12.2.0` SDK with no upper version pin).
-- **Linux-first headless daemon reliability** (systemd user services, `hidepid=2` detection, `posix_spawn` daemon launch without multi-threaded `fork()` deadlocks, SQLite WAL mode with clean corruption recovery, skipping non-regular special files such as UNIX domain sockets/FIFOs/devices, safe sibling traversal on transient `ENOENT`).
+- **Cross-platform macOS & Linux reliability** (`launchd` / macOS Keychain / `FSEvents` / `RubiconEventLoop` + directory-safe `F_GETPATH` on macOS; `systemd` / `hidepid=2` detection / `inotify` on Linux; `posix_spawn` daemon launch without multi-threaded `fork()` deadlocks; SQLite WAL mode with clean corruption recovery; skipping non-regular special files such as UNIX domain sockets/FIFOs/devices; safe sibling traversal on transient `ENOENT`).
 - **Live `.mignore` reload & optional `ignore_symlinks`** — edits to `.mignore` reload automatically without restarting the daemon, and `maestral config set ignore_symlinks true` silences local symlink upload errors.
 - **Drop-in compatibility** with existing `maestral` CLI commands, `~/.config/maestral/` configuration, and SQLite sync indexes — no re-linking required when migrating from upstream Maestral.
 - **Configurable Dropbox OAuth app key** via `MAESTRAL_DROPBOX_APP_KEY` (defaults to the existing Maestral app key).

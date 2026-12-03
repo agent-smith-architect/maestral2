@@ -407,14 +407,17 @@ def start_maestral_daemon(
 
     try:
         # ==== System integration ======================================================
-        # Integrate with CFRunLoop in macOS; avoid deprecated event loop policy API
-        # on Linux / Python 3.14+.
+        # Integrate with CFRunLoop on macOS using RubiconEventLoop directly (avoids
+        # deprecated asyncio event loop policy APIs on Python 3.14+ / rubicon-objc 0.6+).
         if IS_MACOS:
             dlogger.debug("Integrating with CFEventLoop")
 
-            from rubicon.objc.eventloop import EventLoopPolicy
+            from rubicon.objc import eventloop as rubicon_eventloop
 
-            loop = EventLoopPolicy().new_event_loop()
+            if hasattr(rubicon_eventloop, "RubiconEventLoop"):
+                loop = rubicon_eventloop.RubiconEventLoop()
+            else:
+                loop = rubicon_eventloop.EventLoopPolicy().new_event_loop()
         else:
             loop = asyncio.new_event_loop()
 

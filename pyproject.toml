@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "2.1.0"
+version = "2.1.1"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
 maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
 license = { text = "MIT" }
 description = "Maestral2 — actively maintained fork and continuation of Maestral, an open-source Dropbox client (Python 3.14+)."
 classifiers = [
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Operating System :: Unix",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",

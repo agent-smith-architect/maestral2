@@ -72,7 +72,7 @@ class CredentialStorage:
 
     def __init__(self, config_name: str) -> None:
         self._config_name = config_name
-        self._logger = scoped_logger(config_name, __name__)
+        self._logger = scoped_logger(__name__, config_name)
 
         self._conf = MaestralConfig(config_name)
 

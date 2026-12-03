@@ -451,3 +451,38 @@ def test_ignore_symlinks_setting_and_cli_bool_parsing(
     res = runner.invoke(cli_main, ["config", "set", "ignore_symlinks", "false", "-c", m.config_name])
     assert res.exit_code == 0, res.output
     assert m.get_conf("sync", "ignore_symlinks") is False
+
+
+def test_macos_get_canonically_cased_path_and_norm_func_forwarding(tmp_path: Path) -> None:
+    from maestral.utils.path import (
+        _macos_get_canonically_cased_path,
+        to_existing_unnormalized_path,
+    )
+
+    folder = tmp_path / "MixedCase"
+    folder.mkdir()
+
+    # Verify custom norm_func is forwarded by to_existing_unnormalized_path.
+    matched = to_existing_unnormalized_path(
+        "MIXEDCASE", root=str(tmp_path), norm_func=str.lower
+    )
+    assert matched == str(folder)
+
+    # Verify _macos_get_canonically_cased_path opens with O_RDONLY|O_NOFOLLOW and closes fd.
+    with (
+        patch("maestral.utils.path.os.open", return_value=42) as open_mock,
+        patch("maestral.utils.path.fcntl.fcntl", return_value=b"/Users/Test/Dir\x00\x00"),
+        patch("maestral.utils.path.os.close") as close_mock,
+    ):
+        resolved = _macos_get_canonically_cased_path("/Users/test/dir")
+
+    assert resolved == "/Users/Test/Dir"
+    open_mock.assert_called_once_with("/Users/test/dir", os.O_RDONLY | os.O_NOFOLLOW)
+    close_mock.assert_called_once_with(42)
+
+
+def test_credential_storage_logger_name(config_name: str) -> None:
+    from maestral.keyring import CredentialStorage
+
+    storage = CredentialStorage(config_name)
+    assert storage._logger.name == f"{config_name}-maestral.keyring"

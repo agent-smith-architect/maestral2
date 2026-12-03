@@ -4,7 +4,7 @@
 
 **maestral2** (`agent-smith-architect/maestral2`) is the actively maintained fork and continuation of Sam Schott's archived [Maestral](https://github.com/samschott/maestral) open-source Dropbox client (MIT license).
 
-- **Target runtime:** Python 3.14+ on Linux (headless systemd daemon + CLI).
+- **Target runtime:** Python 3.14+ on macOS and Linux (daemon + CLI).
 - **Drop-in compatibility:** Preserves the `maestral` Python package name, CLI entrypoint, and `~/.config/maestral/` state directory so existing Dropbox auth, configuration, and SQLite sync indexes migrate without re-linking.
 - **Dependencies:** Tracks modern `dropbox>=12.2.0` SDK releases without unnecessary upper-bound pins.
 
