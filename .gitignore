@@ -159,3 +159,8 @@ Temporary Items
 
 # Source archive packed by `snapcraft cleanbuild` before pushing to the LXD container
 /*_source.tar.bz2
+compass-out/
+ai_todo/
+ai_tools/_temp/
+.brv/
+.secrets

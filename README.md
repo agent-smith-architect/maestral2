@@ -1,20 +1,17 @@
-[![PyPi Release](https://img.shields.io/pypi/v/maestral.svg)](https://pypi.org/project/maestral/)
-[![Pyversions](https://img.shields.io/pypi/pyversions/maestral.svg)](https://pypi.org/pypi/maestral/)
-[![Documentation Status](https://readthedocs.org/projects/maestral/badge/?version=latest)](https://maestral.readthedocs.io/en/latest/?badge=latest)
-[![codecov](https://codecov.io/gh/SamSchott/maestral/branch/master/graph/badge.svg?token=V0C7IQ1MAU)](https://codecov.io/gh/SamSchott/maestral)
+# Maestral2 <img src="https://raw.githubusercontent.com/agent-smith-architect/maestral2/main/src/maestral/resources/maestral.png" align="right" title="Maestral2" width="110" height="110">
 
-# Archived
+**Maestral2** is an actively maintained fork and continuation of [Sam Schott's archived Maestral](https://github.com/samschott/maestral) open-source Dropbox client (MIT license).
 
-As of 2026-07-28, this project is archived. It's been a fun challenge to develop a
-syncing client, but unfortunately, I find too little time to invest in Maestral these
-days. I've also moved away from using Dropbox myself.
+## Fork & Continuation Notes
 
-Maestral will still remain usable in the medium term, but will no longer be actively
-maintained or receive updates.
+Upstream `samschott/maestral` has been archived and is no longer maintained. **Maestral2** continues active maintenance and modernization with focus on:
 
-# Maestral <img src="https://raw.githubusercontent.com/SamSchott/maestral/master/src/maestral/resources/maestral.png" align="right" title="Maestral" width="110" height="110">
+- **Python 3.14+** and modern dependencies (including latest `dropbox>=12.2.0` SDK with no upper version pin).
+- **Linux-first headless daemon reliability** (systemd user services, `hidepid=2` detection, skipping non-regular special files such as UNIX domain sockets/FIFOs/devices, safe sibling traversal on transient `ENOENT`).
+- **Drop-in compatibility** with existing `maestral` CLI commands, `~/.config/maestral/` configuration, and SQLite sync indexes — no re-linking required when migrating from upstream Maestral.
+- **Configurable Dropbox OAuth app key** via `MAESTRAL_DROPBOX_APP_KEY` (defaults to the existing Maestral app key).
 
-A light-weight and open-source Dropbox client for macOS and Linux.
+All original credit for Maestral's architecture and implementation belongs to Sam Schott and upstream contributors under the [MIT License](LICENSE.txt).
 
 ## About
 

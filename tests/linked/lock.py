@@ -82,7 +82,9 @@ class DropboxTestLock:
                 time.sleep(5)
 
     def renew(self, expires_after: float = 10 * 60) -> None:
-        expiry_time = datetime.utcfromtimestamp(time.time() + expires_after)
+        expiry_time = datetime.fromtimestamp(
+            time.time() + expires_after, tz=timezone.utc
+        ).replace(tzinfo=None)
         md = self.client.dbx.files_upload(
             uuid.uuid4().bytes,
             self.lock_path,

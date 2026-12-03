@@ -14,7 +14,7 @@ import os.path as osp
 import platform
 import shutil
 import unicodedata
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Callable, Iterable, Iterator, List, Optional, Tuple, Union
 
 # third party imports
@@ -339,14 +339,20 @@ def delete(
     """
     err: Optional[OSError] = None
 
-    if force_case_sensitive and not equal_but_for_unicode_norm(
-        path, to_existing_unnormalized_path(path)
-    ):
-        err = FileNotFoundError(f"No such file '{path}'")
-        if raise_error:
-            raise err
-        else:
-            return err
+    if force_case_sensitive:
+        try:
+            existing_path = to_existing_unnormalized_path(path)
+        except OSError as e:
+            if raise_error:
+                raise e
+            return e
+
+        if not equal_but_for_unicode_norm(path, existing_path):
+            err = FileNotFoundError(f"No such file '{path}'")
+            if raise_error:
+                raise err
+            else:
+                return err
 
     try:
         shutil.rmtree(path)  # Will raise OSError when it finds a symlink.
@@ -443,13 +449,11 @@ def walk(
                 yield from walk(entry.path, listdir)
 
         except OSError as exc:
-            # Directory may have been deleted between finding it in the directory
-            # list of its parent and trying to list its contents. If this
-            # happens we treat it as empty. Likewise, if the directory was replaced
-            # with a file of the same name (less likely, but possible), it will be
-            # treated as empty.
+            # Directory or entry may have been deleted between finding it in the
+            # directory list of its parent and statting or listing its contents. Skip
+            # the missing entry and continue walking its siblings.
             if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
-                return
+                continue
             else:
                 raise
 
@@ -471,7 +475,19 @@ def content_hash(
     hasher = DropboxContentHasher()
 
     try:
-        mtime = os.lstat(local_path).st_mtime
+        st = os.lstat(local_path)
+        mtime = st.st_mtime
+
+        if S_ISDIR(st.st_mode):
+            return "folder", mtime
+
+        if S_ISLNK(st.st_mode):
+            hasher.update(b"")  # use empty file for symlinks
+            return str(hasher.hexdigest()), mtime
+
+        if not S_ISREG(st.st_mode):
+            # Skip non-regular filesystem special files (sockets, FIFOs, device nodes).
+            return None, None
 
         try:
             with open(local_path, "rb", opener=opener_no_symlink) as f:
@@ -542,6 +558,14 @@ def opener_no_symlink(path: _AnyPath, flags: int) -> int:
     """
     flags |= os.O_NOFOLLOW
     return os.open(path, flags=flags)
+
+
+def is_supported_item_mode(mode: int) -> bool:
+    """
+    Returns whether a stat ``st_mode`` represents a syncable filesystem item
+    (regular file, directory, or symlink), excluding sockets, FIFOs, and device nodes.
+    """
+    return S_ISREG(mode) or S_ISDIR(mode) or S_ISLNK(mode)
 
 
 def exists(path: _AnyPath) -> bool:

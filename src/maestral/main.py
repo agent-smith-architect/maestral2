@@ -204,7 +204,7 @@ class Maestral:
 
         # Create a future which will return once `shutdown_daemon` is called.
         # This can be used by an event loop to wait until maestral has been stopped.
-        if shutdown_future and not shutdown_future.get_loop() is self._loop:
+        if shutdown_future and shutdown_future.get_loop() is not self._loop:
             raise RuntimeError("'shutdown_future' must use the passed event loop.")
 
         self.shutdown_future = shutdown_future
@@ -1420,7 +1420,13 @@ class Maestral:
         update_release_notes = ""
 
         try:
-            resp = requests.get(GITHUB_RELEASES_API)
+            resp = requests.get(GITHUB_RELEASES_API, timeout=15)
+            if resp.status_code == 404:
+                return UpdateCheckResult(
+                    update_available=False,
+                    latest_release=current_version,
+                    release_notes="",
+                )
             resp.raise_for_status()
 
             data = resp.json()
@@ -1443,11 +1449,14 @@ class Maestral:
                 # closest_release == current_version if current_version appears in the
                 # release list. Otherwise closest_release < current_version
                 closest_release = next(
-                    v for v in releases if Version(v) <= Version(current_version)
+                    (v for v in releases if Version(v) <= Version(current_version)),
+                    None,
                 )
-                closest_release_idx = releases.index(closest_release)
-
-                update_release_notes_list = release_notes[0:closest_release_idx]
+                if closest_release is not None:
+                    closest_release_idx = releases.index(closest_release)
+                    update_release_notes_list = release_notes[0:closest_release_idx]
+                else:
+                    update_release_notes_list = release_notes
                 update_release_notes = "\n".join(update_release_notes_list)
         except CONNECTION_ERRORS:
             raise UpdateCheckError(

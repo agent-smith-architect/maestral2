@@ -114,6 +114,8 @@ class _DropboxSDK(Dropbox):
         auth_type: str,
         request_binary: bytes | Iterator[bytes] | None,
         timeout: float | None = None,
+        extra_headers: dict[str, str] | None = None,
+        **kwargs: Any,
     ) -> RouteResult | RouteErrorResult:
         # Custom handling to allow for streamed and chunked uploads. This is mostly
         # reproduced from the parent function but without limiting the request body
@@ -127,14 +129,17 @@ class _DropboxSDK(Dropbox):
             if USER_AUTH not in auth_types:
                 raise BadInputException("Unhandled auth type: {}".format(auth_type))
 
-            headers = {
+            headers: dict[str, Any] = {
                 "User-Agent": self._user_agent,
-                "Authorization": f"Bearer {self._oauth2_access_token}",
             }
 
             if self._headers:
                 headers.update(self._headers)
 
+            if extra_headers:
+                headers.update(extra_headers)
+
+            headers["Authorization"] = f"Bearer {self._oauth2_access_token}"
             headers["Content-Type"] = "application/octet-stream"
             headers["Dropbox-API-Arg"] = request_json_arg
             body = request_binary
@@ -169,7 +174,9 @@ class _DropboxSDK(Dropbox):
                 request_json_arg,
                 auth_type,
                 request_binary,
-                timeout,
+                timeout=timeout,
+                extra_headers=extra_headers,
+                **kwargs,
             )
 
 

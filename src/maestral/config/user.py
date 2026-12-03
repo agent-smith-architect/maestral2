@@ -404,7 +404,9 @@ class UserConfig(DefaultsConfig):
             if save:
                 self.save()
 
-    def remove_section(self, section: str, save: bool = True) -> bool:
+    def remove_section(
+        self, section: str | cp._UNNAMED_SECTION, save: bool = True
+    ) -> bool:
         """
         Remove ``section`` and all options within it.
 
@@ -418,7 +420,9 @@ class UserConfig(DefaultsConfig):
                 self.save()
             return res
 
-    def remove_option(self, section: str, option: str, save: bool = True) -> bool:
+    def remove_option(
+        self, section: str | cp._UNNAMED_SECTION, option: str, save: bool = True
+    ) -> bool:
         """
         Remove ``option`` from ``section``.
 

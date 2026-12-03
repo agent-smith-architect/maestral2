@@ -124,6 +124,7 @@ from .utils.path import (
     is_child,
     is_equal_or_child,
     is_fs_case_sensitive,
+    is_supported_item_mode,
     isdir,
     isfile,
     move,
@@ -225,9 +226,6 @@ class FSEventHandler(FileSystemEventHandler):
 
         self._enabled = False
         self.has_events = Condition()
-
-        self.file_event_types = file_event_types
-        self.dir_event_types = dir_event_types
 
         self.file_event_types = file_event_types
         self.dir_event_types = dir_event_types
@@ -334,10 +332,15 @@ class FSEventHandler(FileSystemEventHandler):
                 return True
 
             # Check if event is marked as to ignore by a recursive parent. For moved
-            # events, source and destination path most both be children of the
-            # respective paths of the event to ignore.
+            # events, source and destination path must both be children of the
+            # respective paths of the event to ignore. Creating and writing files inside
+            # a recursively-ignored newly created folder can emit both created and
+            # modified events on Linux inotify.
             elif recursive:
-                if not event.event_type == ignore_event.event_type:
+                if event.event_type != ignore_event.event_type and not (
+                    ignore_event.event_type == EVENT_TYPE_CREATED
+                    and event.event_type == EVENT_TYPE_MODIFIED
+                ):
                     continue
 
                 if not is_equal_or_child(event.src_path, ignore_event.src_path):
@@ -377,6 +380,21 @@ class FSEventHandler(FileSystemEventHandler):
         # macOS. See https://github.com/samschott/maestral/issues/671.
         if is_moved(event) and event.src_path == event.dest_path:
             return
+
+        # Skip special filesystem nodes (sockets, FIFOs, device files) that Dropbox
+        # cannot represent and that cannot be safely opened/hashed.
+        if event.event_type in (
+            EVENT_TYPE_CREATED,
+            EVENT_TYPE_MODIFIED,
+            EVENT_TYPE_MOVED,
+        ):
+            target_path = event.dest_path if is_moved(event) else event.src_path
+            try:
+                st = os.lstat(target_path)
+            except OSError:
+                st = None
+            if st is not None and not is_supported_item_mode(st.st_mode):
+                return
 
         # Check if event should be ignored.
         if self._is_ignored(event):
@@ -443,7 +461,10 @@ class ActivityNode:
         self.sync_events = set(sync_events)
 
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__}(name={self.name}, children={self.children}, sync_events={self.sync_events})>"
+        return (
+            f"<{self.__class__.__name__}(name={self.name}, "
+            f"children={self.children}, sync_events={self.sync_events})>"
+        )
 
 
 class ActivityTree(ActivityNode):
@@ -1092,6 +1113,9 @@ class SyncEngine:
         if S_ISDIR(stat.st_mode):
             return "folder"
 
+        if not is_supported_item_mode(stat.st_mode):
+            return None
+
         mtime: float | None = stat.st_mtime
 
         with self._database_access():
@@ -1145,7 +1169,7 @@ class SyncEngine:
         return self._mignore_path
 
     @property
-    def mignore_rules(self) -> PathSpec:
+    def mignore_rules(self) -> PathSpec[Any]:
         """List of mignore rules following git wildmatch syntax (read only)."""
         return self._mignore_rules
 
@@ -3811,9 +3835,15 @@ class SyncEngine:
     ) -> Iterator[os.DirEntry[str]]:
         with os.scandir(path) as it:
             for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_supported_item_mode(st.st_mode):
+                    continue
                 dbx_path = self.to_dbx_path(entry.path)
                 if not self.is_excluded(entry.path) and not self._is_mignore_path(
-                    dbx_path, entry.is_dir(follow_symlinks=False)
+                    dbx_path, S_ISDIR(st.st_mode)
                 ):
                     yield entry
 

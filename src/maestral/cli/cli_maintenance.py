@@ -216,7 +216,7 @@ def diff(
 
     # Color the lines.
     if not no_color:
-        diff_output = [color(i, l) for i, l in enumerate(diff_output)]
+        diff_output = [color(i, line) for i, line in enumerate(diff_output)]
 
     # Enter pager if diff is too long
     if len(diff_output) > 30 and not no_pager:

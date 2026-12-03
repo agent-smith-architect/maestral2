@@ -81,6 +81,8 @@ def get_newer_version(version: str, releases: Iterable[str]) -> Optional[str]:
     :returns: The version string of the latest release if a newer release is available.
     """
     releases = [r for r in releases if not Version(r).is_prerelease]
+    if not releases:
+        return None
     releases.sort(key=Version)
     latest_release = releases[-1]
 

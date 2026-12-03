@@ -4,27 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "1.9.7.dev0"
+version = "2.0.0"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
+maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
 license = { text = "MIT" }
-description = "Open-source Dropbox client for macOS and Linux."
+description = "Maestral2 — actively maintained fork and continuation of Maestral, an open-source Dropbox client (Python 3.14+)."
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: Unix",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3 :: Only",
 ]
-urls = { Homepage = "https://maestral.app" }
-requires-python = ">=3.10"
+urls = { Homepage = "https://github.com/agent-smith-architect/maestral2", Repository = "https://github.com/agent-smith-architect/maestral2", Upstream = "https://github.com/samschott/maestral" }
+requires-python = ">=3.14"
 dependencies = [
     "click>=8.2.0",
     "desktop-notifier>=5.0.0",
-    "dropbox>=11.28.0,<13.0",
+    "dropbox>=12.2.0",
     "fasteners>=0.15",
     "keyring>=22",
     "keyrings.alt>=3.1.0",
@@ -35,7 +33,7 @@ dependencies = [
     "rich",
     "rubicon-objc>=0.4.1;sys_platform=='darwin'",
     "setuptools",
-    "survey>=4.0,<6.0",
+    "survey>=4.0",
     "typing_extensions",
     "watchdog>=2.0.1",
     "xattr",
@@ -52,12 +50,8 @@ gui = [
 ]
 syslog = ["systemd-python"]
 lint = [
-    "black",
-    "flake8",
-    "flake8-pyproject",
-    "isort",
     "mypy",
-    "pyupgrade",
+    "ruff",
     "types-requests",
     "types-setuptools",
 ]
@@ -85,22 +79,19 @@ maestral = "maestral.cli:main"
 [tool.setuptools.data-files]
 "share/icons/hicolor/512x512/apps" = ["src/maestral/resources/maestral.png"]
 
-[tool.flake8]
-ignore = "E203,E501,E704,W503,H306"
-statistics = "True"
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E203"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"
 strict = true
 # Disable some strict flags because of untyped dependencies:
 disallow_subclassing_any = false
 disallow_untyped_calls = false
 warn_return_any = false
 ignore_missing_imports = true
-
-[tool.black]
-line-length = 88
-target-version = ["py310", "py311", "py312", "py313"]
-
-[tool.isort]
-profile = "black"

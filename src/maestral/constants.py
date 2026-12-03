@@ -3,6 +3,7 @@ This module provides constants used throughout the maestral, the GUI and CLI. It
 be kept free of memory heavy imports.
 """
 
+import os
 import pathlib
 import platform
 
@@ -96,7 +97,7 @@ IS_MACOS = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 
 # keys
-DROPBOX_APP_KEY = "2jmbq42w7vof78h"
+DROPBOX_APP_KEY = os.environ.get("MAESTRAL_DROPBOX_APP_KEY") or "2jmbq42w7vof78h"
 
 # urls
-GITHUB_RELEASES_API = "https://api.github.com/repos/samschott/maestral/releases"
+GITHUB_RELEASES_API = "https://api.github.com/repos/agent-smith-architect/maestral2/releases"

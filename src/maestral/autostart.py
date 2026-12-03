@@ -247,6 +247,8 @@ def get_available_implementation() -> SupportedImplementations | None:
     if IS_MACOS:
         return SupportedImplementations.launchd
     if IS_LINUX:
+        if osp.isdir("/run/systemd/system"):
+            return SupportedImplementations.systemd
         init_command = cat(Path("/proc/1/comm"))
         if init_command is not None and b"systemd" in init_command:
             return SupportedImplementations.systemd
@@ -302,6 +304,7 @@ class AutoStart:
 
     def __init__(self, config_name: str) -> None:
         self.implementation = get_available_implementation()
+        orig_config_name = config_name
 
         # When using systemd, infer the config name from service name.
         if self.implementation == SupportedImplementations.systemd:
@@ -344,7 +347,7 @@ class AutoStart:
             )
 
             self._impl = AutoStartSystemd(
-                service_name="maestral-daemon@maestral.service",
+                service_name=f"maestral-daemon@{orig_config_name}.service",
                 start_cmd=" ".join(start_cmd),
                 unit_dict={"Description": "Maestral daemon for the config %i"},
                 service_dict={
