@@ -1,3 +1,12 @@
+## v2.3.5
+
+* If Maestral cannot read the Dropbox folder during startup, it reports the
+  filesystem error and stops startup. This prevents a stopped sync from
+  appearing ready.
+* The Mac menu alerts you if it loses contact with the service while starting,
+  pausing or resuming sync. It checks the current status again without
+  repeating your request.
+
 ## v2.3.4
 
 * Foreground startup respects pause and stop requests. A clean stop, an
