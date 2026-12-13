@@ -124,8 +124,8 @@ class SyncEvent(Model):
     The :class:`ItemType`. May be undetermined for remote deletions.
     """
 
-    sync_time = NonNullColumn(SqlFloat())
-    """Timestamp in Unix epoch seconds the SyncEvent was registered."""
+    sync_time = NonNullColumn(SqlFloat(), index=True)
+    """Unix timestamp when the event was queued, updated on successful completion."""
 
     dbx_id = Column(SqlString())
     """

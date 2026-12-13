@@ -2347,7 +2347,7 @@ class SyncEngine:
     def get_history(
         self, dbx_path: str | None = None, limit: int | None = None
     ) -> list[SyncEvent]:
-        """Return the latest matching changes in chronological order."""
+        """Return matching sync events in chronological order, oldest first."""
         with self._database_access():
             query: Query
             if dbx_path is None:
@@ -2355,19 +2355,19 @@ class SyncEngine:
             else:
                 query = MatchQuery(SyncEvent.dbx_path, dbx_path)
 
-            order = "IFNULL(change_time, sync_time)"
+            # A file may have been modified years before it was synced.
             if limit and limit > 0:
                 # Apply the limit before constructing models. Break timestamp ties
                 # by insertion order so repeated queries return the same rows.
                 clause, args = query.clause()
                 events = self._history_table.select_sql(
-                    f"WHERE {clause} ORDER BY {order} DESC, id DESC LIMIT ?",
+                    f"WHERE {clause} ORDER BY sync_time DESC, id DESC LIMIT ?",
                     *args, limit,
                 )
                 events.reverse()
                 return events
 
-            events = self._history_table.select(query.order_by(f"{order}, id"))
+            events = self._history_table.select(query.order_by("sync_time, id"))
             return events[-limit:] if limit else events
 
     def reset_sync_state(self) -> None:
@@ -4613,10 +4613,7 @@ class SyncEngine:
                         self._pending_uploads.discard(event.dbx_path_from_lower)
             self.activity.discard(event)
 
-        # Add events to history database.
-        if event.status == SyncStatus.Done:
-            with self._database_access():
-                self._history_table.save(event)
+        self._record_history(event)
 
         return event
 
@@ -6240,10 +6237,7 @@ class SyncEngine:
                 self.clear_sync_errors_from_event(event, direction=SyncDirection.Up)
             self.activity.discard(event)
 
-        # Add events to history database.
-        if event.status == SyncStatus.Done:
-            with self._database_access():
-                self._history_table.save(event)
+        self._record_history(event)
 
         return event
 
@@ -7435,6 +7429,13 @@ class SyncEngine:
                 else:
                     self.fs_events.queue_event(FileDeletedEvent(local_path))
 
+    def _record_history(self, event: SyncEvent) -> None:
+        if event.status is SyncStatus.Done:
+            with self._database_access():
+                # Workers can finish long after a batch was queued, in any order.
+                event.sync_time = time.time()
+                self._history_table.save(event)
+
     def _clean_history(self) -> None:
         """Commits new events and removes all events older than ``_keep_history`` from
         history."""
@@ -7444,7 +7445,7 @@ class SyncEngine:
             keep_history = self._conf.get("sync", "keep_history")
 
             self._db.execute(
-                "DELETE FROM history WHERE IFNULL(change_time, sync_time) < ?",
+                "DELETE FROM history WHERE sync_time < ?",
                 now - keep_history,
             )
             self._history_table.clear_cache()

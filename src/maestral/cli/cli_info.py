@@ -166,10 +166,10 @@ def activity(m: Maestral) -> None:
 def history(m: Maestral, dropbox_path: str, limit: int) -> None:
     dbx_path = None if dropbox_path == "/" else dropbox_path
     events = m.get_history(dbx_path, limit=limit)
-    table = rich_table("Path", "Change", "Location", "Time")
+    table = rich_table("Path", "Change", "Location", "Sync time")
 
     for event in events:
-        dt_local_naive = datetime.fromtimestamp(event.change_time_or_sync_time)
+        dt_local_naive = datetime.fromtimestamp(event.sync_time)
         location = "local" if event.direction is SyncDirection.Up else "remote"
         table.add_row(
             Text(event.dbx_path, overflow="ellipsis", no_wrap=True),

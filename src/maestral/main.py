@@ -743,7 +743,7 @@ class Maestral:
                     "path": event.dbx_path,
                     "change": event.change_type.value,
                     "direction": event.direction.value,
-                    "time": event.change_time_or_sync_time,
+                    "time": event.sync_time,
                 }
                 for event in reversed(self.sync.get_history(limit=5))
             ]
@@ -895,8 +895,7 @@ class Maestral:
         :param dbx_path: If given, show sync history for the specified Dropbox path only.
         :param limit: Maximum number of items to return. If None, all entries will be
             returned.
-        :returns: A lists of all sync events since ``keep_history`` sorted by time with
-            the oldest event first.
+        :returns: Matching events sorted by sync time, oldest first.
         :raises NotLinkedError: if no Dropbox account is linked.
         """
         self._check_linked()

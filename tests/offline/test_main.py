@@ -111,6 +111,48 @@ def test_status_summary_uses_cached_connection_and_counts(m: Maestral, tmp_path:
         assert m.get_status_summary()["status"] == maestral.main.PAUSED
 
 
+def test_history_uses_sync_time_for_order_display_and_expiry(m: Maestral, tmp_path: Path) -> None:
+    from time import time
+
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncEvent, SyncStatus
+
+    m.set_conf("auth", "account_id", "configured")
+    m.set_conf("sync", "keep_history", 7 * 86400)
+    now = time()
+    # The archive was queued before "previous" but completed last.
+    for name, completed, modified in (
+        ("expired", now - 10 * 86400, now + 86400),
+        ("previous", now - 60, now - 120),
+        ("archive", now, now - 365 * 86400),
+    ):
+        event = SyncEvent(
+            direction=SyncDirection.Down,
+            item_type=ItemType.File,
+            dbx_path=f"/{name}",
+            dbx_path_lower=f"/{name}",
+            local_path=str(tmp_path / name),
+            change_type=ChangeType.Added,
+            sync_time=completed - (120 if name == "archive" else 1),
+            change_time=modified,
+            status=SyncStatus.Queued,
+            size=1,
+            completed=0,
+        )
+        with (
+            patch.object(m.sync, "_on_remote_file", return_value=SyncStatus.Done),
+            patch("maestral.sync.time.time", return_value=completed),
+        ):
+            m.sync._create_local_entry(event)
+
+    assert [e.dbx_path for e in m.sync.get_history(limit=2)] == ["/previous", "/archive"]
+    latest = m.get_status_summary(include_details=True)["recent"][0]
+    assert latest["path"] == "/archive" and latest["time"] == now
+    m.sync._clean_history()
+    history = m.sync.get_history()
+    assert [e.dbx_path for e in history] == ["/previous", "/archive"]
+    assert history[-1].change_time == now - 365 * 86400
+
+
 def test_recent_changes_and_issues_are_bounded_and_keyring_free(m: Maestral, tmp_path: Path) -> None:
     from maestral.models import ChangeType, ItemType, SyncDirection, SyncErrorEntry, SyncEvent, SyncStatus
 
