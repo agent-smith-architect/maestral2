@@ -6,13 +6,14 @@ objects for a running daemon.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import datetime as dt
 import enum
 import fcntl
 
 # system imports
 import inspect
 import os
-import pickle
 import re
 import signal
 import struct
@@ -20,9 +21,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from pprint import pformat
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, ContextManager, Iterable
+from typing import TYPE_CHECKING, Any, ClassVar
 
 # external imports
 import Pyro5
@@ -35,10 +38,10 @@ from Pyro5.api import (
     register_dict_to_class,
 )
 from Pyro5.errors import CommunicationError
-from Pyro5.serializers import serpent
 
 from . import core, exceptions, models
 from .constants import ENV, IS_MACOS
+from .database.orm import Model
 
 # local imports
 from .utils import exc_info_tuple
@@ -65,6 +68,7 @@ __all__ = [
     "stop_maestral_daemon_process",
     "MaestralProxy",
     "CommunicationError",
+    "SystemdNotifier",
 ]
 
 
@@ -116,42 +120,370 @@ class Start(enum.Enum):
     Uninitialized = 3
 
 
-# ==== error serialization =============================================================
+# ==== typed IPC serialization =========================================================
+
+_SAFE_DEBUG_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_USEC",
+    "WATCHDOG_PID",
+    "PYTHONUNBUFFERED",
+)
+
+_ALLOWED_ENUMS: dict[str, type[enum.Enum]] = {}
+_ALLOWED_DATACLASSES: dict[str, type[Any]] = {}
+_ALLOWED_MODELS: dict[str, type[Model]] = {}
+_ALLOWED_EXCEPTIONS: dict[str, type[exceptions.MaestralApiError]] = {}
 
 
-def check_signature(signature: str, obj: bytes) -> None:
-    pass
+def _register_allowed_ipc_types() -> None:
+    for module in (core, models, exceptions):
+        for klass_name, klass in inspect.getmembers(module, inspect.isclass):
+            if klass.__module__ != module.__name__:
+                continue
+            if issubclass(klass, enum.Enum):
+                _ALLOWED_ENUMS[klass_name] = klass
+            elif dataclasses.is_dataclass(klass):
+                _ALLOWED_DATACLASSES[klass_name] = klass
+            elif issubclass(klass, Model) and klass is not Model:
+                _ALLOWED_MODELS[klass_name] = klass
+            elif issubclass(klass, exceptions.MaestralApiError):
+                _ALLOWED_EXCEPTIONS[klass_name] = klass
+
+
+_register_allowed_ipc_types()
+
+
+def _encode_ipc_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dt.datetime):
+        return {"__maestral_type__": "datetime", "iso": value.isoformat()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_ipc_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _encode_ipc_value(v) for k, v in value.items()}
+    if (
+        isinstance(value, enum.Enum)
+        or dataclasses.is_dataclass(value)
+        or isinstance(value, (Model, exceptions.MaestralApiError))
+    ):
+        return serialize_api_types(value)
+    raise TypeError(f"Unsupported IPC value type: {type(value).__name__}")
+
+
+def _decode_ipc_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dt.datetime):
+        return value
+    if isinstance(value, (enum.Enum, Model, exceptions.MaestralApiError)):
+        return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return value
+    if isinstance(value, list):
+        return [_decode_ipc_value(item) for item in value]
+    if isinstance(value, dict):
+        if value.get("__maestral_type__") == "datetime":
+            iso = value.get("iso")
+            if not isinstance(iso, str):
+                raise ValueError("Invalid datetime payload in IPC message")
+            return dt.datetime.fromisoformat(iso)
+        if "__class__" in value and isinstance(value["__class__"], str):
+            return deserialize_api_types(value["__class__"], value)
+        return {k: _decode_ipc_value(v) for k, v in value.items()}
+    raise ValueError(f"Unsupported IPC payload value type: {type(value).__name__}")
 
 
 def serialize_api_types(obj: Any) -> dict[str, Any]:
     """
+    Serializes an explicitly allowed Maestral API object (enum, dataclass, ORM model,
+    or MaestralApiError subclass) into a plain field dictionary without pickle.
+
     :param obj: Object to serialize.
-    :returns: Serialized object.
+    :returns: Serialized dictionary.
     """
-    res = pickle.dumps(obj)
-    return {"__class__": type(obj).__name__, "object": res, "signature": ""}
+    cls = type(obj)
+    class_name = cls.__name__
+
+    if class_name in _ALLOWED_ENUMS and isinstance(obj, _ALLOWED_ENUMS[class_name]):
+        return {"__class__": class_name, "value": obj.value}
+
+    if class_name in _ALLOWED_DATACLASSES and isinstance(
+        obj, _ALLOWED_DATACLASSES[class_name]
+    ):
+        fields = {
+            f.name: _encode_ipc_value(getattr(obj, f.name))
+            for f in dataclasses.fields(cls)
+        }
+        return {"__class__": class_name, "fields": fields}
+
+    if class_name in _ALLOWED_MODELS and isinstance(obj, _ALLOWED_MODELS[class_name]):
+        fields = {
+            col.name: _encode_ipc_value(getattr(obj, col.name))
+            for col in cls.__columns__
+        }
+        return {"__class__": class_name, "fields": fields}
+
+    if class_name in _ALLOWED_EXCEPTIONS and isinstance(
+        obj, _ALLOWED_EXCEPTIONS[class_name]
+    ):
+        payload: dict[str, Any] = {
+            "__class__": class_name,
+            "title": obj.title,
+            "message": obj.message,
+            "dbx_path": obj.dbx_path,
+            "dbx_path_from": obj.dbx_path_from,
+            "local_path": obj.local_path,
+            "local_path_from": obj.local_path_from,
+        }
+        if isinstance(obj, exceptions.DatabaseError):
+            payload["sqlite_errorcode"] = obj.sqlite_errorcode
+        return payload
+
+    raise TypeError(f"Refusing to serialize unregistered IPC class: {class_name}")
 
 
 def deserialize_api_types(class_name: str, d: dict[str, Any]) -> Any:
     """
-    Deserializes an API type. Allowed classes are defined in:
-        * :mod:`maestral.core`
-        * :mod:`maestral.model`
-        * :mod:`maestral.exceptions`
+    Deserializes an explicitly allowlisted Maestral API type from a field dictionary.
+    Rejects unregistered classes, unknown fields, and legacy pickle payloads.
 
     :param class_name: Name of class to deserialize.
-    :param d: Dictionary of serialized class.
+    :param d: Dictionary of serialized class fields.
     :returns: Deserialized object.
     """
-    bytes_message = serpent.tobytes(d["object"])
-    check_signature(d["signature"], bytes_message)
-    return pickle.loads(bytes_message)
+    if not isinstance(d, dict):
+        raise ValueError(f"Invalid IPC payload for {class_name}")
+
+    if class_name in _ALLOWED_ENUMS:
+        if "value" not in d:
+            raise ValueError(f"Missing enum value for {class_name}")
+        return _ALLOWED_ENUMS[class_name](d["value"])
+
+    if class_name in _ALLOWED_DATACLASSES:
+        cls = _ALLOWED_DATACLASSES[class_name]
+        raw_fields = d.get("fields")
+        if not isinstance(raw_fields, dict):
+            raise ValueError(f"Missing dataclass fields for {class_name}")
+        expected = {f.name for f in dataclasses.fields(cls)}
+        if set(raw_fields.keys()) != expected:
+            raise ValueError(
+                f"Unexpected fields for {class_name}: {sorted(raw_fields.keys())}"
+            )
+        decoded = {k: _decode_ipc_value(v) for k, v in raw_fields.items()}
+        return cls(**decoded)
+
+    if class_name in _ALLOWED_MODELS:
+        model_cls = _ALLOWED_MODELS[class_name]
+        raw_fields = d.get("fields")
+        if not isinstance(raw_fields, dict):
+            raise ValueError(f"Missing model fields for {class_name}")
+        allowed_cols = {col.name for col in model_cls.__columns__}
+        if not set(raw_fields.keys()).issubset(allowed_cols):
+            raise ValueError(
+                f"Unexpected columns for {class_name}: {sorted(raw_fields.keys())}"
+            )
+        decoded = {k: _decode_ipc_value(v) for k, v in raw_fields.items()}
+        return model_cls(**decoded)
+
+    if class_name in _ALLOWED_EXCEPTIONS:
+        exc_cls = _ALLOWED_EXCEPTIONS[class_name]
+        title = d.get("title")
+        message = d.get("message", "")
+        if not isinstance(title, str) or not isinstance(message, str):
+            raise ValueError(f"Invalid exception fields for {class_name}")
+        for path_key in ("dbx_path", "dbx_path_from", "local_path", "local_path_from"):
+            val = d.get(path_key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"Invalid {path_key} field for {class_name}")
+        kwargs: dict[str, Any] = {
+            "title": title,
+            "message": message,
+            "dbx_path": d.get("dbx_path"),
+            "dbx_path_from": d.get("dbx_path_from"),
+            "local_path": d.get("local_path"),
+            "local_path_from": d.get("local_path_from"),
+        }
+        if issubclass(exc_cls, exceptions.DatabaseError):
+            code = d.get("sqlite_errorcode")
+            if code is not None and (isinstance(code, bool) or not isinstance(code, int)):
+                raise ValueError("Invalid sqlite_errorcode for DatabaseError")
+            kwargs["sqlite_errorcode"] = code
+        return exc_cls(**kwargs)
+
+    raise ValueError(f"Refusing to deserialize unregistered IPC class: {class_name}")
 
 
-for module in core, models, exceptions:
-    for klass_name, klass in inspect.getmembers(module, inspect.isclass):
-        register_class_to_dict(klass, serialize_api_types)
-        register_dict_to_class(klass_name, deserialize_api_types)
+for _registry in (
+    _ALLOWED_ENUMS,
+    _ALLOWED_DATACLASSES,
+    _ALLOWED_MODELS,
+    _ALLOWED_EXCEPTIONS,
+):
+    for _klass_name, _klass in _registry.items():
+        register_class_to_dict(_klass, serialize_api_types)
+        register_dict_to_class(_klass_name, deserialize_api_types)
+
+
+_MAESTRAL_RPC_EXPOSED_NAMES: frozenset[str] = frozenset(
+    {
+        "account_profile_pic_path",
+        "bandwidth_limit_down",
+        "bandwidth_limit_up",
+        "check_for_updates",
+        "clear_fatal_errors",
+        "config_name",
+        "connected",
+        "create_dropbox_directory",
+        "create_shared_link",
+        "dropbox_path",
+        "exclude_items",
+        "excluded_items",
+        "excluded_status",
+        "fatal_errors",
+        "get_account_info",
+        "get_activity",
+        "get_auth_url",
+        "get_conf",
+        "get_file_diff",
+        "get_file_status",
+        "get_history",
+        "get_metadata",
+        "get_profile_pic",
+        "get_space_usage",
+        "get_state",
+        "get_status_summary",
+        "include_items",
+        "link",
+        "list_folder",
+        "list_folder_iterator",
+        "list_revisions",
+        "list_shared_links",
+        "log_level",
+        "move_dropbox_directory",
+        "notification_level",
+        "notification_snooze",
+        "paused",
+        "pending_dropbox_folder",
+        "pending_first_download",
+        "pending_link",
+        "rebuild_index",
+        "reset_sync_state",
+        "restore",
+        "revoke_shared_link",
+        "running",
+        "set_conf",
+        "set_state",
+        "shutdown_daemon",
+        "start_sync",
+        "status",
+        "status_change_longpoll",
+        "stop_sync",
+        "sync_errors",
+        "to_local_path",
+        "unlink",
+        "version",
+        "wait_for_startup_preflight",
+    }
+)
+
+
+def _coerce_rpc_args(
+    method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """
+    Reconstructs enum/datetime arguments that Pyro5 Serpent encodes as plain strings
+    (notably ``create_shared_link``'s ``visibility``, ``access_level``, and ``expires``).
+    """
+    if method_name != "create_shared_link":
+        return args, kwargs
+
+    arg_list = list(args)
+    kw = dict(kwargs)
+
+    # Signature: (dbx_path, visibility=..., access_level=..., allow_download=None, password=None, expires=None)
+    if len(arg_list) > 1 and isinstance(arg_list[1], str):
+        arg_list[1] = core.LinkAudience(arg_list[1])
+    if "visibility" in kw and isinstance(kw["visibility"], str):
+        kw["visibility"] = core.LinkAudience(kw["visibility"])
+
+    if len(arg_list) > 2 and isinstance(arg_list[2], str):
+        arg_list[2] = core.LinkAccessLevel(arg_list[2])
+    if "access_level" in kw and isinstance(kw["access_level"], str):
+        kw["access_level"] = core.LinkAccessLevel(kw["access_level"])
+
+    if len(arg_list) > 5 and isinstance(arg_list[5], str):
+        arg_list[5] = dt.datetime.fromisoformat(arg_list[5])
+    if "expires" in kw and isinstance(kw["expires"], str):
+        kw["expires"] = dt.datetime.fromisoformat(kw["expires"])
+
+    return tuple(arg_list), kw
+
+
+def _create_rpc_facade(target: Maestral) -> Any:
+    """
+    Wraps ``target`` in an object that exposes only the explicit allowlisted RPC
+    methods and properties to Pyro5, hiding internal components (``cred_storage``,
+    ``client``, ``sync``, ``manager``, ``close``, etc.).
+    """
+    cls_attrs: dict[str, Any] = {}
+    target_cls = type(target)
+
+    for name in _MAESTRAL_RPC_EXPOSED_NAMES:
+        attr = getattr(target_cls, name, None)
+        if attr is None:
+            continue
+        if isinstance(attr, property):
+            def _make_prop(prop_name: str, has_setter: bool) -> property:
+                def fget(self: Any) -> Any:
+                    return getattr(self._target, prop_name)
+
+                fget.__name__ = prop_name
+                expose(fget)
+
+                if has_setter:
+                    def fset(self: Any, val: Any) -> None:
+                        setattr(self._target, prop_name, val)
+
+                    fset.__name__ = prop_name
+                    expose(fset)
+                    return property(fget, fset)
+                return property(fget)
+
+            cls_attrs[name] = _make_prop(name, attr.fset is not None)
+        elif callable(attr):
+            def _make_method(method_name: str) -> Any:
+                def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    coerced_args, coerced_kwargs = _coerce_rpc_args(
+                        method_name, args, kwargs
+                    )
+                    return getattr(self._target, method_name)(
+                        *coerced_args, **coerced_kwargs
+                    )
+
+                method.__name__ = method_name
+                return expose(method)
+
+            cls_attrs[name] = _make_method(name)
+
+    def _init(self: Any, wrapped: Maestral) -> None:
+        self._target = wrapped
+
+    cls_attrs["__init__"] = _init
+    facade_cls = type("_MaestralRPCFacade", (), cls_attrs)
+    return facade_cls(target)
 
 
 # ==== interprocess locking ============================================================
@@ -358,7 +690,10 @@ def wait_for_startup(config_name: str, timeout: float = 30) -> None:
 
 
 def start_maestral_daemon(
-    config_name: str = "maestral", log_to_stderr: bool = False
+    config_name: str = "maestral",
+    log_to_stderr: bool = False,
+    *,
+    defer_ready: bool = False,
 ) -> None:
     """
     Starts the Maestral daemon with event loop in the current thread.
@@ -398,7 +733,8 @@ def start_maestral_daemon(
             handler.close()
         raise RuntimeError(msg)
 
-    dlogger.debug("Environment:\n%s", pformat(os.environ.copy()))
+    safe_env = {k: os.environ[k] for k in _SAFE_DEBUG_ENV_KEYS if k in os.environ}
+    dlogger.debug("Diagnostic environment:\n%s", pformat(safe_env))
 
     # Acquire PID lock file.
     lock = maestral_lock(config_name)
@@ -446,17 +782,22 @@ def start_maestral_daemon(
         dlogger.debug("Creating Pyro daemon")
 
         shutdown_future = loop.create_future()
-        maestral_daemon = expose(Maestral)(
+        maestral_daemon = Maestral(
             config_name,
             log_to_stderr=log_to_stderr,
             event_loop=loop,
             shutdown_future=shutdown_future,
         )
+        rpc_facade = _create_rpc_facade(maestral_daemon)
 
         dlogger.debug("Starting event loop")
 
         with Daemon(unixsocket=sockpath) as daemon:
-            daemon.register(maestral_daemon, f"maestral.{config_name}")
+            try:
+                os.chmod(sockpath, 0o600)
+            except OSError:
+                dlogger.warning("Could not tighten permissions on socket %r", sockpath)
+            daemon.register(rpc_facade, f"maestral.{config_name}")
 
             # Reduce Pyro's housekeeping frequency from 2 sec to 20 sec.
             # This avoids constantly waking the CPU when we are idle.
@@ -477,7 +818,8 @@ def start_maestral_daemon(
                 dlogger.debug("Running as systemd notify service")
                 dlogger.debug("NOTIFY_SOCKET = %s", NOTIFY_SOCKET)
 
-            sd_notifier.notify("READY=1")
+            if not defer_ready:
+                sd_notifier.notify("READY=1")
 
             # Notify systemd periodically if alive.
             if IS_WATCHDOG and WATCHDOG_USEC:
@@ -669,7 +1011,7 @@ def stop_maestral_daemon_process(
     return Stop.Killed
 
 
-class MaestralProxy(ContextManager["MaestralProxy"]):
+class MaestralProxy(AbstractContextManager["MaestralProxy"]):
     """A Proxy to the Maestral daemon
 
     All methods and properties of Maestral's public API are accessible and calls /

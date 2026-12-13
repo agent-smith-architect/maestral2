@@ -20,7 +20,12 @@ from maestral.cli.core import OrderedGroup
 from maestral.client import DropboxClient, _DropboxSDK
 from maestral.daemon import Start
 from maestral.errorhandling import get_session_lookup_error_msg
-from maestral.exceptions import DataCorruptionError, FileSizeError, SyncError
+from maestral.exceptions import (
+    DataCorruptionError,
+    FileSizeError,
+    MaestralApiError,
+    SyncError,
+)
 from maestral.main import Maestral
 from maestral.models import (
     ChangeType,
@@ -155,12 +160,15 @@ def test_special_files_skipped_in_scan_hash_and_events(
         assert "pipe.fifo" not in scanned_names
         assert "zmq.ipc" not in scanned_names
 
-        # FSEventHandler drops real-time events for sockets and FIFOs.
-        sync.fs_events.disable()
-        sync.fs_events.enable()
-        sync.fs_events.on_any_event(FileCreatedEvent(str(fifo_path)))
-        sync.fs_events.on_any_event(FileCreatedEvent(str(active_sock_path)))
-        assert sync.fs_events.local_file_event_queue.empty()
+        # FSEventHandler drops real-time events for sockets and FIFOs (use an isolated
+        # handler so delayed observer events for regular.txt cannot race with assertions).
+        from maestral.sync import FSEventHandler
+
+        isolated_events = FSEventHandler()
+        isolated_events.enable()
+        isolated_events.on_any_event(FileCreatedEvent(str(fifo_path)))
+        isolated_events.on_any_event(FileCreatedEvent(str(active_sock_path)))
+        assert isolated_events.local_file_event_queue.empty()
     finally:
         sock.close()
 
@@ -267,7 +275,9 @@ def test_batch_polling_never_sleeps_zero_and_guards_batch_size_one(
     with patch("maestral.client.time.sleep", side_effect=sleep_calls.append):
         res = client.make_dir_batch(["/one"], batch_size=1)
 
-    assert res == []
+    assert len(res) == 1
+    assert isinstance(res[0], MaestralApiError)
+    assert res[0].dbx_path == "/one"
     assert all(interval >= 0.5 for interval in sleep_calls)
 
 

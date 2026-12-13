@@ -16,15 +16,19 @@ import copy
 import logging
 import os
 import os.path as osp
+import re
 import shutil
+import stat
+import tempfile
+from collections.abc import Iterable, Iterator, MutableSet
 from threading import RLock
-from typing import Any, Dict, Iterator, MutableSet, TypeVar, Iterable
+from typing import Any, TypeVar
 
 from packaging.version import Version
 
 logger = logging.getLogger(__name__)
 
-_DefaultsType = Dict[str, Dict[str, Any]]
+_DefaultsType = dict[str, dict[str, Any]]
 _T = TypeVar("_T")
 _DEFAULT_VERSION = Version("0.0.0")
 
@@ -68,11 +72,49 @@ class DefaultsConfig(cp.ConfigParser):
         super().set(section, option, value)
 
     def save(self) -> None:
-        """Save config into the associated file."""
+        """Atomically save config into the associated file."""
         os.makedirs(self._dirname, exist_ok=True)
+        existing_mode: int | None = None
+        try:
+            existing_mode = stat.S_IMODE(os.stat(self.config_path).st_mode)
+        except OSError:
+            existing_mode = None
 
-        with open(self.config_path, "w", encoding="utf-8") as configfile:
-            self.write(configfile)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._dirname,
+                prefix=f".{self._filename}-",
+                suffix=".tmp",
+                delete=False,
+            ) as configfile:
+                tmp_path = configfile.name
+                self.write(configfile)
+                configfile.flush()
+                os.fsync(configfile.fileno())
+            if existing_mode is not None:
+                os.chmod(tmp_path, existing_mode)
+            os.replace(tmp_path, self.config_path)
+            tmp_path = None
+            try:
+                dir_fd = os.open(self._dirname, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError:
+                dir_fd = -1
+            if dir_fd >= 0:
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(dir_fd)
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @property
     def config_path(self) -> str:
@@ -187,11 +229,13 @@ class UserConfig(DefaultsConfig):
         """
         Make a backup of the configuration file.
 
-        :param version: If a version is provided, it will be appended to the backup
-            file name.
+        :param version: If a version is provided, it will be appended after the config
+            suffix so sibling profile names (e.g. ``work`` and ``work-2.0``) cannot
+            collide.
         """
         os.makedirs(self._dirname, exist_ok=True)
         backup_path = self.backup_path_for_version(version)
+        os.makedirs(osp.dirname(backup_path), exist_ok=True)
 
         try:
             shutil.copyfile(self.config_path, backup_path)
@@ -231,17 +275,24 @@ class UserConfig(DefaultsConfig):
         """
         Get backup location based on version.
 
+        Places the version token after ``self._suffix`` (e.g. ``work.ini.20.0.bak``)
+        and omits the duplicate dot on unversioned backups (``work.ini.bak``) so
+        profile names like ``work`` and ``work-2.0`` never collide.
+
         :param version: The version of the backup, if any.
-        :returns: The back for the backup file.
+        :returns: The path for the backup file.
         """
         directory = osp.join(self._dirname, self._backup_folder)
 
         if version:
-            filename = f"{self._filename}-{str(version)}"
+            name = f"{self._filename}{self._suffix}.{str(version)}.{self._backup_suffix}"
+        elif self._filename.endswith("."):
+            # Disambiguate trailing-dot profiles (e.g. "work.") so their unversioned
+            # backup never collides with legacy double-dot backups ("work..ini.bak")
+            # created by older versions of profile "work".
+            name = f"{self._filename}{self._suffix}.backup.{self._backup_suffix}"
         else:
-            filename = self._filename
-
-        name = f"{filename}.{self._suffix}.{self._backup_suffix}"
+            name = f"{self._filename}{self._suffix}.{self._backup_suffix}"
 
         return osp.join(directory, name)
 
@@ -256,6 +307,97 @@ class UserConfig(DefaultsConfig):
         pass
 
     # --- Public API -------------------------------------------------------------------
+
+    def save(self) -> None:
+        """Atomically save config into the associated file under the config lock."""
+        with self._lock:
+            super().save()
+
+    def set_many(
+        self, updates: Iterable[tuple[str, str, Any]], save: bool = True
+    ) -> None:
+        """
+        Atomically validate and apply multiple ``(section, option, value)`` updates.
+        Restores prior in-memory values if validation or persistence fails.
+        """
+        update_list = list(updates)
+        if not update_list:
+            return
+
+        with self._lock:
+            coerced_updates: list[tuple[str, str, Any]] = []
+            pending_defaults: dict[tuple[str, str], Any] = {}
+            for section, option, value in update_list:
+                key = (section, option)
+                default_value = pending_defaults.get(
+                    key, self.get_default(section, option)
+                )
+                if default_value is NoDefault:
+                    default_value = value
+                    pending_defaults[key] = default_value
+
+                if (
+                    isinstance(default_value, float)
+                    and isinstance(value, int)
+                    and not isinstance(value, bool)
+                ):
+                    value = float(value)
+
+                if type(default_value) is not type(value):
+                    raise ValueError(
+                        f"Inconsistent type for config value [{section}][{option}]. "
+                        f"Expected {default_value.__class__.__name__} but "
+                        f"got {value.__class__.__name__}."
+                    )
+                coerced_updates.append((section, option, value))
+
+            snapshots: list[tuple[str, str, bool, bool, str | None, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for section, option, _ in coerced_updates:
+                key = (section, option)
+                if key not in seen:
+                    seen.add(key)
+                    has_sec = self.has_section(section)
+                    has_opt = has_sec and self.has_option(section, option)
+                    raw_val = (
+                        super().get(section, option, raw=True) if has_opt else None
+                    )
+                    prev_default = self.get_default(section, option)
+                    snapshots.append(
+                        (section, option, has_sec, has_opt, raw_val, prev_default)
+                    )
+
+            try:
+                for section, option, value in coerced_updates:
+                    if self.get_default(section, option) is NoDefault:
+                        self.set_default(section, option, value)
+                    self._set(section, option, value)
+                if save:
+                    self.save()
+            except Exception:
+                for (
+                    section,
+                    option,
+                    has_sec,
+                    has_opt,
+                    raw_val,
+                    prev_default,
+                ) in snapshots:
+                    if prev_default is NoDefault:
+                        sec_defaults = self.default_config.get(section)
+                        if sec_defaults is not None:
+                            sec_defaults.pop(option, None)
+                            if not sec_defaults:
+                                self.default_config.pop(section, None)
+                    if not has_sec:
+                        if self.has_section(section):
+                            super().remove_section(section)
+                    elif not has_opt:
+                        if self.has_option(section, option):
+                            super().remove_option(section, option)
+                    elif raw_val is not None:
+                        super().set(section, option, raw_val)
+                raise
 
     def get_version(self) -> Version:
         """
@@ -383,27 +525,7 @@ class UserConfig(DefaultsConfig):
         :param value: Config value.
         :param save: Whether to save the changes to the drive.
         """
-        with self._lock:
-            default_value = self.get_default(section, option)
-
-            if default_value is NoDefault:
-                default_value = value
-                self.set_default(section, option, default_value)
-
-            if isinstance(default_value, float) and isinstance(value, int):
-                value = float(value)
-
-            if type(default_value) is not type(value):
-                raise ValueError(
-                    f"Inconsistent type for config value [{section}][{option}]. "
-                    f"Expected {default_value.__class__.__name__} but "
-                    f"got {value.__class__.__name__}."
-                )
-
-            self._set(section, option, value)
-
-            if save:
-                self.save()
+        self.set_many([(section, option, value)], save=save)
 
     def remove_section(
         self, section: str | cp._UNNAMED_SECTION, save: bool = True
@@ -450,14 +572,103 @@ class UserConfig(DefaultsConfig):
             except FileNotFoundError:
                 pass
 
-            # remove saved backups
+            # remove saved backups belonging specifically to this config
             if osp.isdir(backup_path):
-                for file in os.scandir(backup_path):
-                    if file.name.startswith(self._filename):
-                        try:
-                            os.remove(file.path)
-                        except FileNotFoundError:
-                            pass
+                # Check whether this profile's own name looks like "<base>-<ver>"
+                # (with or without a trailing dot, e.g. "work-2.0" or "work-2.0.")
+                # where "<base><suffix>" exists. In that case "<base>-<ver>..ini.bak"
+                # could be "<base>"'s legacy versioned backup — preserve it.
+                ambiguous_with_parent = False
+                base_for_ver = (
+                    self._filename[:-1]
+                    if self._filename.endswith(".")
+                    else self._filename
+                )
+                m_ver = re.match(r"^(.+)-(\d+\.\d+(?:\.\d+)?)$", base_for_ver)
+                if m_ver:
+                    parent_cfg = osp.join(
+                        self._dirname, f"{m_ver.group(1)}{self._suffix}"
+                    )
+                    if osp.exists(parent_cfg):
+                        ambiguous_with_parent = True
+
+                exact_backups: set[str] = set()
+                if self._filename.endswith("."):
+                    exact_backups.add(
+                        f"{self._filename}{self._suffix}.backup.{self._backup_suffix}"
+                    )
+                    parent_without_dot = osp.join(
+                        self._dirname, f"{self._filename[:-1]}{self._suffix}"
+                    )
+                    if not ambiguous_with_parent and not osp.exists(parent_without_dot):
+                        exact_backups.add(
+                            f"{self._filename}{self._suffix}.{self._backup_suffix}"
+                        )
+                else:
+                    exact_backups.add(
+                        f"{self._filename}{self._suffix}.{self._backup_suffix}"
+                    )
+
+                dot_sibling_cfg = osp.join(
+                    self._dirname, f"{self._filename}.{self._suffix}"
+                )
+                if not ambiguous_with_parent and not osp.exists(dot_sibling_cfg):
+                    exact_backups.add(
+                        f"{self._filename}.{self._suffix}.{self._backup_suffix}"
+                    )
+
+                new_versioned_prefix = f"{self._filename}{self._suffix}."
+                new_versioned_suffix = f".{self._backup_suffix}"
+                versioned_prefix = f"{self._filename}-"
+                # Legacy _get_backup_path() historically joined with an extra dot when
+                # self._suffix starts with "." (e.g. "work-20.0..ini.bak").
+                versioned_suffixes = (
+                    f".{self._suffix}.{self._backup_suffix}",
+                    f"{self._suffix}.{self._backup_suffix}",
+                )
+                with os.scandir(backup_path) as it:
+                    for file in it:
+                        matches_versioned = False
+                        if (
+                            file.name.startswith(new_versioned_prefix)
+                            and file.name.endswith(new_versioned_suffix)
+                            and len(file.name)
+                            > len(new_versioned_prefix) + len(new_versioned_suffix)
+                        ):
+                            ver_part = file.name[
+                                len(new_versioned_prefix) : -len(new_versioned_suffix)
+                            ]
+                            if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", ver_part):
+                                matches_versioned = True
+                        elif file.name.startswith(versioned_prefix):
+                            for vsuf in versioned_suffixes:
+                                if file.name.endswith(vsuf):
+                                    version_part = file.name[
+                                        len(versioned_prefix) : -len(vsuf)
+                                    ]
+                                    # Match clean numeric version backups (e.g. "20.0" or
+                                    # "1.0.0") and preserve ambiguous backups if a sibling
+                                    # profile with that exact name exists.
+                                    if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version_part):
+                                        sibling_cfg = osp.join(
+                                            self._dirname,
+                                            f"{self._filename}-{version_part}{self._suffix}",
+                                        )
+                                        dot_sibling_cfg = osp.join(
+                                            self._dirname,
+                                            f"{self._filename}-{version_part}.{self._suffix}",
+                                        )
+                                        if not osp.exists(sibling_cfg) and not (
+                                            vsuf.startswith(".")
+                                            and osp.exists(dot_sibling_cfg)
+                                        ):
+                                            matches_versioned = True
+                                    break
+                        if file.name in exact_backups or matches_versioned:
+                            try:
+                                os.remove(file.path)
+                            except FileNotFoundError:
+                                pass
 
 
 # ======================================================================================
@@ -495,34 +706,53 @@ class PersistentMutableSet(MutableSet[_T]):
     def add(self, entry: _T) -> None:
         with self._lock:
             state_list = self._conf.get(self.section, self.option)
-            state_list = set(state_list)
-            state_list.add(entry)
-            self._conf.set(self.section, self.option, list(state_list))
+            if entry in state_list:
+                return
+            updated = set(state_list)
+            updated.add(entry)
+            self._conf.set(self.section, self.option, list(updated))
 
     def discard(self, entry: _T) -> None:
         with self._lock:
             state_list = self._conf.get(self.section, self.option)
-            state_list = set(state_list)
-            state_list.discard(entry)
-            self._conf.set(self.section, self.option, list(state_list))
+            if entry not in state_list:
+                return
+            updated = set(state_list)
+            updated.discard(entry)
+            self._conf.set(self.section, self.option, list(updated))
 
     def update(self, *others: Iterable[_T]) -> None:
         with self._lock:
-            state_list = self._conf.get(self.section, self.option)
-            state_list = set(state_list)
-            state_list.update(*others)
-            self._conf.set(self.section, self.option, list(state_list))
+            current = set(self._conf.get(self.section, self.option))
+            updated = current.copy()
+            updated.update(*others)
+            if updated == current:
+                return
+            self._conf.set(self.section, self.option, list(updated))
 
     def difference_update(self, *others: Iterable[_T]) -> None:
         with self._lock:
-            state_list = self._conf.get(self.section, self.option)
-            state_list = set(state_list)
-            state_list.difference_update(*others)
-            self._conf.set(self.section, self.option, list(state_list))
+            current = set(self._conf.get(self.section, self.option))
+            updated = current.copy()
+            updated.difference_update(*others)
+            if updated == current:
+                return
+            self._conf.set(self.section, self.option, list(updated))
+
+    def replace(self, remove: Iterable[_T], add: Iterable[_T]) -> None:
+        """Atomically removes ``remove`` and adds ``add`` in a single persisted write."""
+        with self._lock:
+            current = set(self._conf.get(self.section, self.option))
+            updated = (current - set(remove)) | set(add)
+            if updated == current:
+                return
+            self._conf.set(self.section, self.option, list(updated))
 
     def clear(self) -> None:
         """Clears all elements."""
         with self._lock:
+            if not self._conf.get(self.section, self.option):
+                return
             self._conf.set(self.section, self.option, [])
 
     def __repr__(self) -> str:

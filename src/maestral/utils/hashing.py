@@ -4,9 +4,9 @@ from __future__ import annotations
 
 # system imports
 import hashlib
-from typing import BinaryIO, Union
+from typing import BinaryIO
 
-_WritableBuffer = Union[bytes, bytearray]
+_WritableBuffer = bytes | bytearray
 
 
 class DropboxContentHasher:
@@ -88,7 +88,9 @@ class DropboxContentHasher:
         c = DropboxContentHasher.__new__(DropboxContentHasher)
         c._overall_hasher = self._overall_hasher.copy()
         c._block_hasher = self._block_hasher.copy()
+        c._digested = False
         c._block_pos = self._block_pos
+        c.digest_size = self.digest_size
         return c
 
 

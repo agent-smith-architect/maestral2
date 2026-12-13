@@ -10,7 +10,8 @@ import errno
 
 # system imports
 import os
-from typing import Any, Callable, Iterator, TypeVar, Union
+from typing import Any, TypeVar
+from collections.abc import Callable, Iterator
 
 # external imports
 import requests
@@ -65,7 +66,7 @@ CONNECTION_ERRORS = (
     ConnectionError,
 )
 
-LocalError = Union[MaestralApiError, OSError]
+LocalError = MaestralApiError | OSError
 
 FT = TypeVar("FT", bound=Callable[..., Any])
 
@@ -372,7 +373,9 @@ def dropbox_to_maestral_error(
                 text = "Data corruption during upload. Please try again."
                 err_cls = DataCorruptionError
 
-        elif isinstance(error, files.UploadSessionLookupError):
+        elif isinstance(
+            error, (files.UploadSessionLookupError, files.UploadSessionAppendError)
+        ):
             title = "Could not upload file"
             text, err_cls = get_session_lookup_error_msg(error)
 

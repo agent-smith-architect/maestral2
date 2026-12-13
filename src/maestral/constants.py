@@ -9,13 +9,13 @@ import platform
 
 # system imports
 import sys
+from contextlib import AbstractContextManager
 from enum import Enum
-from typing import ContextManager
 from importlib.metadata import PackageNotFoundError, metadata
 from importlib.resources import as_file, files
 
 
-def resource_path(package: str, resource: str) -> ContextManager[pathlib.Path]:
+def resource_path(package: str, resource: str) -> AbstractContextManager[pathlib.Path]:
     return as_file(files(package) / resource)
 
 

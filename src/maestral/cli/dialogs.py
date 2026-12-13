@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import Callable, Sequence, TypeVar
-
-from typing_extensions import ParamSpec
+from collections.abc import Callable, Sequence
+from typing import ParamSpec, TypeVar
 
 P = ParamSpec("P")
 T = TypeVar("T")

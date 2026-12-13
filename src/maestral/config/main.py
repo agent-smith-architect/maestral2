@@ -70,6 +70,7 @@ DEFAULTS_STATE: _DefaultsType = {
         "did_finish_indexing": False,  # indicates completed indexing
         "pending_uploads": [],  # incomplete uploads to retry on next sync
         "pending_downloads": [],  # incomplete downloads to retry on next sync
+        "pending_excluded_deletions": [],  # excluded local items whose cleanup did not finish
     },
 }
 
@@ -158,3 +159,11 @@ def MaestralState(config_name: str) -> UserConfig:
     with _state_lock:
         state_path = get_data_path(CONFIG_DIR_NAME, f"{config_name}.state")
         return _get_conf(config_name, state_path, DEFAULTS_STATE, _state_instances)
+
+
+def clear_config_registries() -> None:
+    """Clears cached MaestralConfig and MaestralState singleton registries."""
+    with _config_lock:
+        _config_instances.clear()
+    with _state_lock:
+        _state_instances.clear()

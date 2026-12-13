@@ -12,6 +12,8 @@ from maestral.main import Maestral
 from maestral.utils.appdirs import get_home_dir
 from maestral.utils.path import delete, generate_cc_name
 
+from ..conftest import require_verified_test_account
+
 fsevents_logger = logging.getLogger("fsevents")
 fsevents_logger.setLevel(logging.DEBUG)
 
@@ -21,6 +23,7 @@ def pytest_addoption(parser):
 
 
 def clean_dropbox_dir(c: DropboxClient, lock_path: str) -> None:
+    require_verified_test_account(c)
     for link in c.list_shared_links():
         c.revoke_shared_link(link.url)
 

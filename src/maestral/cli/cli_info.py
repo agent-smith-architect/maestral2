@@ -4,7 +4,7 @@ import os
 import sys
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING
 
 import click
 from rich.columns import Columns
@@ -93,7 +93,7 @@ def activity(m: Maestral) -> None:
 
     from Pyro5.errors import ConnectionClosedError
 
-    EventKey = Tuple[str, SyncDirection]
+    EventKey = tuple[str, SyncDirection]
     progressbar_for_path: dict[EventKey, TaskID] = {}
 
     def _event_key(e: SyncEvent) -> EventKey:

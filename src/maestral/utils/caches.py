@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from threading import RLock
-from typing import Any, Hashable
+from typing import Any
+from collections.abc import Hashable
 
 
 class LRUCache:

@@ -1,7 +1,8 @@
 import os
-from typing import List, TypeVar
+import re
+from typing import TypeVar
 
-from ..utils.appdirs import get_conf_path, get_data_path
+from ..utils.appdirs import get_cache_path, get_conf_path, get_data_path, get_log_path, get_runtime_path
 from .main import MaestralConfig, MaestralState
 from .user import PersistentMutableSet
 
@@ -18,7 +19,7 @@ __all__ = [
 _C = TypeVar("_C", bound=str)
 
 
-def list_configs() -> List[str]:
+def list_configs() -> list[str]:
     """
     Lists all maestral configs.
 
@@ -32,40 +33,94 @@ def list_configs() -> List[str]:
     return configs
 
 
-def remove_configuration(config_name: str) -> None:
+def _remove_file_if_exists(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def remove_configuration(
+    config_name: str, *, remove_migration_journal: bool = False
+) -> None:
     """
     Removes all config and state files associated with the given configuration.
 
     :param config_name: The configuration to remove.
+    :param remove_migration_journal: Whether to also delete any interrupted path-root
+        migration recovery journal (``<config_name>.migration.json``). Defaults to
+        ``False`` so recovery state is preserved unless explicitly requested.
     """
+    validate_config_name(config_name)
 
     MaestralConfig(config_name).cleanup()
     MaestralState(config_name).cleanup()
 
     data_path = get_data_path("maestral")
+    runtime_path = get_runtime_path("maestral", create=False)
+    cache_path = get_cache_path("maestral", create=False)
+    log_path = get_log_path("maestral", create=False)
 
-    files = []
+    exact_files = [
+        os.path.join(data_path, f"{config_name}.db"),
+        os.path.join(data_path, f"{config_name}.db-wal"),
+        os.path.join(data_path, f"{config_name}.db-shm"),
+        os.path.join(data_path, f"{config_name}.db-journal"),
+        os.path.join(data_path, f"{config_name}.relocation_journal.json"),
+        os.path.join(runtime_path, f"{config_name}.lock"),
+        os.path.join(runtime_path, f"{config_name}.sock"),
+        os.path.join(cache_path, f"{config_name}_profile_pic.jpeg"),
+        os.path.join(log_path, f"{config_name}.log"),
+    ]
+    if remove_migration_journal:
+        exact_files.append(os.path.join(data_path, f"{config_name}.migration.json"))
 
-    for file_name in os.listdir(data_path):
-        if file_name.startswith(config_name):
-            files.append(os.path.join(data_path, file_name))
+    for file in exact_files:
+        _remove_file_if_exists(file)
 
-    for file in files:
-        try:
-            os.unlink(file)
-        except OSError:
-            pass
+    # Remove profile-owned exclusion/tombstone manifests and detached WAL journals.
+    if os.path.isdir(data_path):
+        manifest_pat = re.compile(
+            rf"^{re.escape(config_name)}\.(?:excl|tomb)_[0-9a-f]{{32}}(?:\.json|\.det\.jsonl)$"
+        )
+        with os.scandir(data_path) as it:
+            for entry in it:
+                if manifest_pat.match(entry.name):
+                    _remove_file_if_exists(entry.path)
+
+    # Remove only numeric rotated log files (e.g. "<config_name>.log.1") without
+    # matching sibling profiles such as "<config_name>.log.dev".
+    if os.path.isdir(log_path):
+        rotated_prefix = f"{config_name}.log."
+        with os.scandir(log_path) as it:
+            for entry in it:
+                if entry.name.startswith(rotated_prefix):
+                    suffix = entry.name[len(rotated_prefix) :]
+                    if suffix.isdigit():
+                        _remove_file_if_exists(entry.path)
 
 
 def validate_config_name(string: _C) -> _C:
     """
-    Validates that the config name does not contain any whitespace.
+    Validates that the config name is non-empty, contains no whitespace, and cannot
+    act as a path component or path traversal segment.
 
     :param string: String to validate.
     :returns: The input value.
-    :raises ValueError: if the config name contains whitespace.
+    :raises ValueError: if the config name is invalid.
     """
-    if len(string.split()) > 1:
+    if not string:
+        raise ValueError("Config name may not be empty")
+    if any(ch.isspace() for ch in string):
         raise ValueError("Config name may not contain any whitespace")
+    if (
+        "\x00" in string
+        or "/" in string
+        or "\\" in string
+        or os.sep in string
+        or (os.altsep and os.altsep in string)
+        or string in (".", "..")
+    ):
+        raise ValueError("Config name may not contain path separators or traversal segments")
 
     return string

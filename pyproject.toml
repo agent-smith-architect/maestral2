@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77.0.0", "build"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestral"
-version = "2.2.1"
+version = "2.3.0"
 authors = [{ name = "Sam Schott", email = "sam.schott@outlook.com" }]
 maintainers = [{ name = "Persea", email = "persea.org@proton.me" }]
 license = "MIT"
@@ -35,9 +35,7 @@ dependencies = [
     "requests>=2.16.2",
     "rich",
     "rubicon-objc>=0.4.1;sys_platform=='darwin'",
-    "setuptools",
     "survey>=4.0",
-    "typing_extensions",
     "watchdog>=2.0.1",
     "xattr",
 ]
@@ -55,7 +53,6 @@ lint = [
     "mypy",
     "ruff",
     "types-requests",
-    "types-setuptools",
 ]
 test = [
     "pytest",
@@ -71,6 +68,7 @@ docs = [
     "sphinx-mdinclude==0.6.2",
 ]
 dev = [
+    "build",
     "bump2version",
     "maestral[lint,test]",
 ]
@@ -86,7 +84,7 @@ target-version = "py314"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B008", "B020", "B023", "RUF012", "SIM115", "PLW1510"]
+select = ["E", "F", "W", "B008", "B020", "B023", "RUF012", "SIM115", "PLW1510", "UP006", "UP007", "UP035", "UP045"]
 ignore = ["E203"]
 
 [tool.mypy]

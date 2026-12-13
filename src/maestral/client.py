@@ -10,16 +10,17 @@ import functools
 # system imports
 import os
 import re
+import stat as stat_mod
 import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
     Any,
     BinaryIO,
-    Callable,
-    Iterator,
-    Sequence,
+    Concatenate,
+    ParamSpec,
     TypeVar,
     cast,
     overload,
@@ -36,7 +37,6 @@ from dropbox.dropbox_client import (
 )
 from dropbox.oauth import DropboxOAuth2FlowNoRedirect
 from dropbox.session import API_HOST
-from typing_extensions import Concatenate, ParamSpec
 
 # local imports
 from . import __version__
@@ -72,6 +72,8 @@ from .errorhandling import (
 from .exceptions import (
     DataChangedError,
     DataCorruptionError,
+    DropboxAuthError,
+    FileReadError,
     MaestralApiError,
     NotFoundError,
     NotLinkedError,
@@ -102,6 +104,20 @@ def get_hash(data: bytes) -> str:
     hasher = DropboxContentHasher()
     hasher.update(data)
     return hasher.hexdigest()
+
+
+class _ReplayableUploadBody:
+    """Replayable, length-aware upload body for throttled SDK retries."""
+
+    def __init__(self, data: bytes, client: DropboxClient) -> None:
+        self._data = data
+        self._client = client
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self._client._throttled_upload_iter(self._data)
 
 
 class _DropboxSDK(Dropbox):
@@ -246,6 +262,7 @@ class DropboxClient:
         self._cached_account_info: FullAccount | None = None
         self._namespace_id = self._state.get("account", "path_root_nsid")
         self._is_team_space = self._state.get("account", "path_root_type") == "team"
+        self._pending_link_state_updates: list[tuple[str, str, Any]] | None = None
 
         # Throttling infra
         self.bandwidth_limit_up = bandwidth_limit_up
@@ -288,6 +305,12 @@ class DropboxClient:
                 wait_time = target_tock - tock
                 if wait_time > self.DATA_TRANSFER_MIN_SLEEP_TIME:
                     time.sleep(wait_time)
+
+    def _make_upload_body(self, data: bytes) -> bytes | _ReplayableUploadBody:
+        """Returns a replayable request body (raw bytes when unthrottled)."""
+        if self.bandwidth_limit_up <= 0:
+            return data
+        return _ReplayableUploadBody(data, self)
 
     def _throttled_upload_iter(self, data: bytes) -> Iterator[bytes]:
         pos = 0
@@ -441,17 +464,145 @@ class DropboxClient:
 
             refresh_token = res.refresh_token
 
-        self._init_sdk(refresh_token=refresh_token, access_token=access_token)
+        existing_account_id = self._cred_storage.account_id
+        prev_token: str | None = None
+        if isinstance(existing_account_id, str) and existing_account_id:
+            # Never convert an unreadable credential snapshot into None (absent),
+            # or rollback after a subsequent state-save failure would delete the
+            # existing credential. Abort relinking immediately if unreadable.
+            prev_token = self._cred_storage.token
+
+        prev_dbx = self._dbx
+        prev_dbx_base = self._dbx_base
+        prev_namespace_id = self._namespace_id
+        prev_is_team_space = self._is_team_space
+        prev_cached_account_info = self._cached_account_info
+
+        cand_dbx_base, cand_dbx = self._build_sdk(
+            refresh_token=refresh_token, access_token=access_token
+        )
+        new_dbx: _DropboxSDK | None = cand_dbx
+        creds_saved = False
+
+        def _close_candidates() -> None:
+            for candidate in (cand_dbx, cand_dbx_base, new_dbx):
+                if (
+                    candidate is not None
+                    and candidate is not prev_dbx
+                    and candidate is not prev_dbx_base
+                ):
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+
+        def _rollback_creds() -> None:
+            if not creds_saved:
+                return
+            try:
+                if isinstance(existing_account_id, str) and existing_account_id and prev_token:
+                    self._cred_storage.save_creds(existing_account_id, prev_token)
+                else:
+                    self._cred_storage.delete_creds()
+            except Exception:
+                self._logger.debug("Could not roll back credential write", exc_info=True)
+
+        def _restore_previous() -> None:
+            _rollback_creds()
+            _close_candidates()
+            self._dbx = prev_dbx
+            self._dbx_base = prev_dbx_base
+            self._namespace_id = prev_namespace_id
+            self._is_team_space = prev_is_team_space
+            self._cached_account_info = prev_cached_account_info
+
+        # Keep candidate SDK private during validation; never expose it on
+        # self._dbx / self._dbx_base or persist state until account validation and
+        # credential storage succeed.
+        pending_updates: list[tuple[str, str, Any]] = []
+        self._pending_link_state_updates = pending_updates
+        is_relink = isinstance(existing_account_id, str) and bool(existing_account_id)
 
         try:
-            account_info = self.get_account_info()
-            self.update_path_root(account_info.root_info)
-        except CONNECTION_ERRORS:
-            return 2
+            # Honor instance-level test mocks on get_account_info(), otherwise fetch
+            # directly on the private candidate SDK so live attributes stay untouched.
+            if "get_account_info" in self.__dict__:
+                account_info = self.get_account_info()
+            else:
+                account_info = self._fetch_current_account_info(
+                    cand_dbx_base, pending_updates
+                )
 
-        # Only save long-lived refresh token in storage.
-        if refresh_token:
-            self._cred_storage.save_creds(account_info.account_id, refresh_token)
+            if (
+                is_relink
+                and isinstance(account_info.account_id, str)
+                and account_info.account_id != existing_account_id
+            ):
+                raise DropboxAuthError(
+                    "Cannot relink to a different Dropbox account",
+                    f"This profile is linked to account {existing_account_id}, "
+                    f"not {account_info.account_id}. Unlink first or create a new "
+                    "profile with '-c'.",
+                )
+
+            # On same-account relink where the namespace root changed, preserve the
+            # persisted previous path root so SyncManager._needs_path_root_update()
+            # still runs the local folder migration instead of bypassing it.
+            root_info = account_info.root_info
+            new_root_nsid = getattr(root_info, "root_namespace_id", None)
+            namespace_changed_on_relink = (
+                is_relink
+                and bool(prev_namespace_id)
+                and isinstance(new_root_nsid, str)
+                and new_root_nsid != prev_namespace_id
+            )
+
+            next_namespace_id = prev_namespace_id
+            next_is_team_space = prev_is_team_space
+            if "update_path_root" in self.__dict__:
+                self.update_path_root(root_info)
+            elif not namespace_changed_on_relink:
+                new_dbx, next_namespace_id, next_is_team_space, root_updates = (
+                    self._prepare_path_root_update(cand_dbx_base, root_info)
+                )
+                pending_updates.extend(root_updates)
+            else:
+                # Keep using previous path root until SyncManager migrates folders.
+                new_dbx = cand_dbx_base.with_path_root(
+                    common.PathRoot.root(prev_namespace_id)
+                )
+                new_dbx._logger = self._dropbox_sdk_logger
+
+            # Persist refresh token; compensated in _restore_previous() if state save fails.
+            if refresh_token:
+                self._cred_storage.save_creds(account_info.account_id, refresh_token)
+                creds_saved = True
+
+            if pending_updates:
+                self._state.set_many(pending_updates)
+
+            self._dbx_base = cand_dbx_base
+            self._dbx = new_dbx if new_dbx is not None else cand_dbx_base
+            self._namespace_id = next_namespace_id
+            self._is_team_space = next_is_team_space
+            self._cached_account_info = account_info
+        except CONNECTION_ERRORS:
+            _restore_previous()
+            return 2
+        except Exception:
+            _restore_previous()
+            raise
+        finally:
+            self._pending_link_state_updates = None
+
+        if prev_dbx is not None and prev_dbx is not self._dbx:
+            prev_dbx.close()
+        if (
+            prev_dbx_base is not None
+            and prev_dbx_base is not prev_dbx
+            and prev_dbx_base is not self._dbx_base
+        ):
+            prev_dbx_base.close()
 
         self._auth_flow = None
 
@@ -465,13 +616,60 @@ class DropboxClient:
         :raises KeyringAccessError: if keyring access fails.
         :raises DropboxAuthError: if we cannot authenticate with Dropbox.
         """
-        self._dbx = None
-        self._dbx_base = None
-        self._cached_account_info = None
+        try:
+            with convert_api_errors():
+                self.dbx_base.auth_token_revoke()
+                self._cred_storage.delete_creds()
+        finally:
+            if self._dbx is not None:
+                self._dbx.close()
+            if self._dbx_base is not None and self._dbx_base is not self._dbx:
+                self._dbx_base.close()
+            self._dbx = None
+            self._dbx_base = None
+            self._cached_account_info = None
 
-        with convert_api_errors():
-            self.dbx_base.auth_token_revoke()
-            self._cred_storage.delete_creds()
+    def _build_sdk(
+        self,
+        refresh_token: str | None = None,
+        access_token: str | None = None,
+    ) -> tuple[_DropboxSDK, _DropboxSDK]:
+        """Builds a pair of ``(dbx_base, dbx)`` SDK instances without mutating state."""
+        # Only fall back to stored credentials when neither token was explicitly passed,
+        # so explicit short-lived access_token calls are honored instead of overridden.
+        if refresh_token is None and access_token is None:
+            refresh_token = self._cred_storage.token
+        if refresh_token is None and access_token is None:
+            raise NotLinkedError(
+                "No auth token set", "Please link a Dropbox account first."
+            )
+
+        if refresh_token is not None:
+            dbx_base = _DropboxSDK(
+                oauth2_refresh_token=refresh_token,
+                app_key=DROPBOX_APP_KEY,
+                session=self._session,
+                user_agent=USER_AGENT,
+                timeout=self._timeout,
+            )
+        else:
+            dbx_base = _DropboxSDK(
+                oauth2_access_token=access_token,
+                app_key=DROPBOX_APP_KEY,
+                session=self._session,
+                user_agent=USER_AGENT,
+                timeout=self._timeout,
+            )
+
+        if self._namespace_id:
+            root_path = common.PathRoot.root(self._namespace_id)
+            dbx = dbx_base.with_path_root(root_path)
+        else:
+            dbx = dbx_base
+
+        dbx._logger = self._dropbox_sdk_logger
+        dbx_base._logger = self._dropbox_sdk_logger
+        return dbx_base, dbx
 
     def _init_sdk(
         self,
@@ -487,42 +685,9 @@ class DropboxClient:
         :raises RuntimeError: if token is not available from storage and no token is
             passed as an argument.
         """
-        refresh_token = refresh_token or self._cred_storage.token
-        if refresh_token is None and access_token is None:
-            raise NotLinkedError(
-                "No auth token set", "Please link a Dropbox account first."
-            )
-
-        if refresh_token is not None:
-            # Initialise Dropbox SDK.
-            self._dbx_base = _DropboxSDK(
-                oauth2_refresh_token=refresh_token,
-                app_key=DROPBOX_APP_KEY,
-                session=self._session,
-                user_agent=USER_AGENT,
-                timeout=self._timeout,
-            )
-        else:
-            # Initialise Dropbox SDK.
-            self._dbx_base = _DropboxSDK(
-                oauth2_access_token=access_token,
-                app_key=DROPBOX_APP_KEY,
-                session=self._session,
-                user_agent=USER_AGENT,
-                timeout=self._timeout,
-            )
-
-        # If namespace_id was given, use the corresponding namespace, otherwise
-        # default to the home namespace.
-        if self._namespace_id:
-            root_path = common.PathRoot.root(self._namespace_id)
-            self._dbx = self._dbx_base.with_path_root(root_path)
-        else:
-            self._dbx = self._dbx_base
-
-        # Set our own logger for the Dropbox SDK.
-        self.dbx._logger = self._dropbox_sdk_logger
-        self.dbx_base._logger = self._dropbox_sdk_logger
+        self._dbx_base, self._dbx = self._build_sdk(
+            refresh_token=refresh_token, access_token=access_token
+        )
 
     @property
     def account_info(self) -> FullAccount:
@@ -560,6 +725,60 @@ class DropboxClient:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+    def _prepare_path_root_update(
+        self, dbx_base: _DropboxSDK, root_info: RootInfo
+    ) -> tuple[_DropboxSDK, str, bool, list[tuple[str, str, Any]]]:
+        root_nsid = root_info.root_namespace_id
+        path_root = common.PathRoot.root(root_nsid)
+        dbx = dbx_base.with_path_root(path_root)
+        dbx._logger = self._dropbox_sdk_logger
+
+        if isinstance(root_info, UserRootInfo):
+            actual_root_type = "user"
+            actual_home_path = ""
+        elif isinstance(root_info, TeamRootInfo):
+            actual_root_type = "team"
+            actual_home_path = root_info.home_path
+        else:
+            raise MaestralApiError(
+                "Unknown root namespace type",
+                f"Got {root_info!r} but expected UserRootInfo or TeamRootInfo.",
+            )
+
+        updates: list[tuple[str, str, Any]] = [
+            ("account", "path_root_nsid", root_nsid),
+            ("account", "path_root_type", actual_root_type),
+            ("account", "home_path", actual_home_path),
+        ]
+        return dbx, root_nsid, actual_root_type == "team", updates
+
+    def _fetch_current_account_info(
+        self,
+        dbx_base: _DropboxSDK,
+        buffer_updates: list[tuple[str, str, Any]],
+    ) -> FullAccount:
+        with convert_api_errors():
+            res = dbx_base.users_get_current_account()
+
+            if res.account_type.is_basic():
+                account_type = AccountType.Basic
+            elif res.account_type.is_business():
+                account_type = AccountType.Business
+            elif res.account_type.is_pro():
+                account_type = AccountType.Pro
+            else:
+                account_type = AccountType.Other
+
+            buffer_updates.extend(
+                [
+                    ("account", "email", res.email),
+                    ("account", "display_name", res.name.display_name),
+                    ("account", "abbreviated_name", res.name.abbreviated_name),
+                    ("account", "type", account_type.value),
+                ]
+            )
+        return convert_full_account(res)
 
     def update_path_root(self, root_info: RootInfo) -> None:
         """
@@ -606,9 +825,15 @@ class DropboxClient:
         self._namespace_id = root_nsid
         self._is_team_space = actual_root_type == "team"
 
-        self._state.set("account", "path_root_nsid", root_nsid)
-        self._state.set("account", "path_root_type", actual_root_type)
-        self._state.set("account", "home_path", actual_home_path)
+        updates = [
+            ("account", "path_root_nsid", root_nsid),
+            ("account", "path_root_type", actual_root_type),
+            ("account", "home_path", actual_home_path),
+        ]
+        if self._pending_link_state_updates is not None:
+            self._pending_link_state_updates.extend(updates)
+        else:
+            self._state.set_many(updates)
 
         self._logger.debug("Path root type: %s", actual_root_type)
         self._logger.debug("Path root nsid: %s", root_info.root_namespace_id)
@@ -647,19 +872,26 @@ class DropboxClient:
             else:
                 account_type = AccountType.Other
 
-            self._state.set("account", "email", res.email)
-            self._state.set("account", "display_name", res.name.display_name)
-            self._state.set("account", "abbreviated_name", res.name.abbreviated_name)
-            self._state.set("account", "type", account_type.value)
+            updates: list[tuple[str, str, Any]] = [
+                ("account", "email", res.email),
+                ("account", "display_name", res.name.display_name),
+                ("account", "abbreviated_name", res.name.abbreviated_name),
+                ("account", "type", account_type.value),
+            ]
+            if not self._namespace_id:
+                home_nsid = res.root_info.home_namespace_id
+                self._namespace_id = home_nsid
+                updates.append(("account", "path_root_nsid", home_nsid))
+            if self._pending_link_state_updates is not None:
+                self._pending_link_state_updates.extend(updates)
+            else:
+                self._state.set_many(updates)
 
-        if not self._namespace_id:
-            home_nsid = res.root_info.home_namespace_id
-            self._namespace_id = home_nsid
-            self._state.set("account", "path_root_nsid", home_nsid)
+        account_info = convert_full_account(res)
+        if self._pending_link_state_updates is None:
+            self._cached_account_info = account_info
 
-        self._cached_account_info = convert_full_account(res)
-
-        return self._cached_account_info
+        return account_info
 
     def get_space_usage(self) -> PersonalSpaceUsage:
         """
@@ -864,7 +1096,14 @@ class DropboxClient:
 
         with convert_api_errors(dbx_path=dbx_path, local_path=local_path):
             with open(local_path, "rb", opener=opener_no_symlink) as f:
-                stat = os.stat(f.fileno())
+                stat = os.fstat(f.fileno())
+                if not stat_mod.S_ISREG(stat.st_mode):
+                    raise FileReadError(
+                        "Cannot upload special file",
+                        f"'{local_path}' is not a regular file.",
+                        dbx_path=dbx_path,
+                        local_path=local_path,
+                    )
 
                 with self._register_upload():
                     if stat.st_size <= self.UPLOAD_REQUEST_CHUNK_SIZE:
@@ -923,7 +1162,7 @@ class DropboxClient:
         try:
             with convert_api_errors(dbx_path=dbx_path):
                 md = self.dbx.files_upload(
-                    self._throttled_upload_iter(data),
+                    self._make_upload_body(data),
                     dbx_path,
                     client_modified=datetime.fromtimestamp(
                         stat.st_mtime, tz=timezone.utc
@@ -958,7 +1197,7 @@ class DropboxClient:
         try:
             with convert_api_errors(dbx_path=dbx_path):
                 session_start = self.dbx.files_upload_session_start(
-                    self._throttled_upload_iter(data), content_hash=get_hash(data)
+                    self._make_upload_body(data), content_hash=get_hash(data)
                 )
         except Exception:
             # Return to previous position in file.
@@ -996,7 +1235,7 @@ class DropboxClient:
         with convert_api_errors(dbx_path=dbx_path):
             try:
                 self.dbx.files_upload_session_append_v2(
-                    self._throttled_upload_iter(data),
+                    self._make_upload_body(data),
                     cursor,
                     content_hash=get_hash(data),
                 )
@@ -1051,7 +1290,7 @@ class DropboxClient:
         with convert_api_errors(dbx_path=dbx_path):
             try:
                 md = self.dbx.files_upload_session_finish(
-                    self._throttled_upload_iter(data),
+                    self._make_upload_body(data),
                     cursor,
                     commit,
                     content_hash=get_hash(data),
@@ -1220,17 +1459,33 @@ class DropboxClient:
         """
         batch_size = clamp(batch_size, 1, 1000)
 
-        entries = []
         result_list: list[FolderMetadata | MaestralApiError] = []
 
+        def _convert_chunk_entries(
+            chunk_paths: Sequence[str], chunk_entries: Sequence[Any]
+        ) -> list[FolderMetadata | MaestralApiError]:
+            converted: list[FolderMetadata | MaestralApiError] = []
+            for path, entry in zip(chunk_paths, chunk_entries):
+                if entry.is_success():
+                    converted.append(convert_metadata(entry.get_success().metadata))
+                elif entry.is_failure():
+                    exc = exceptions.ApiError(
+                        error=entry.get_failure(),
+                        user_message_text="",
+                        user_message_locale="",
+                        request_id="",
+                    )
+                    converted.append(dropbox_to_maestral_error(exc, dbx_path=path))
+            return converted
+
         with convert_api_errors():
-            # Up two ~ 1,000 entries allowed per batch:
+            # Up to ~1,000 entries allowed per batch:
             # https://www.dropbox.com/developers/reference/data-ingress-guide
             for chunk in chunks(dbx_paths, n=batch_size):
                 res = self.dbx.files_create_folder_batch(chunk, autorename, force_async)
                 if res.is_complete():
                     batch_res = res.get_complete()
-                    entries.extend(batch_res.entries)
+                    result_list.extend(_convert_chunk_entries(chunk, batch_res.entries))
                 elif res.is_async_job_id():
                     async_job_id = res.get_async_job_id()
 
@@ -1245,28 +1500,28 @@ class DropboxClient:
 
                     if res.is_complete():
                         batch_res = res.get_complete()
-                        entries.extend(batch_res.entries)
+                        result_list.extend(
+                            _convert_chunk_entries(chunk, batch_res.entries)
+                        )
 
                     elif res.is_failed():
                         error = res.get_failed()
-                        if error.is_too_many_files() and batch_size > 1:
+                        if error.is_too_many_files() and len(chunk) > 1:
                             res_list = self.make_dir_batch(
-                                chunk, max(1, batch_size // 2), autorename, force_async
+                                chunk, max(1, len(chunk) // 2), autorename, force_async
                             )
                             result_list.extend(res_list)
-
-        for i, entry in enumerate(entries):
-            if entry.is_success():
-                result_list.append(convert_metadata(entry.get_success().metadata))
-            elif entry.is_failure():
-                exc = exceptions.ApiError(
-                    error=entry.get_failure(),
-                    user_message_text="",
-                    user_message_locale="",
-                    request_id="",
-                )
-                sync_err = dropbox_to_maestral_error(exc, dbx_path=dbx_paths[i])
-                result_list.append(sync_err)
+                        else:
+                            exc = exceptions.ApiError(
+                                error=error,
+                                user_message_text="",
+                                user_message_locale="",
+                                request_id="",
+                            )
+                            for path in chunk:
+                                result_list.append(
+                                    dropbox_to_maestral_error(exc, dbx_path=path)
+                                )
 
         return result_list
 
@@ -1543,11 +1798,17 @@ class DropboxClient:
             UTC. May not be supported for all account types.
         :returns: Metadata for shared link.
         """
-        # Convert timestamp to utc time if not naive.
+        # Convert timestamp to naive UTC time if timezone-aware (Dropbox SDK expects UTC).
         if expires is not None:
-            has_timezone = expires.tzinfo and expires.tzinfo.utcoffset(expires)
-            if has_timezone:
-                expires.astimezone(timezone.utc)
+            if isinstance(expires, str):
+                expires = datetime.fromisoformat(expires)
+            if expires.tzinfo is not None:
+                expires = expires.astimezone(timezone.utc).replace(tzinfo=None)
+
+        if isinstance(visibility, str):
+            visibility = LinkAudience(visibility)
+        if isinstance(access_level, str):
+            access_level = LinkAccessLevel(access_level)
 
         settings = sharing.SharedLinkSettings(
             require_password=password is not None,

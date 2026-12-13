@@ -79,15 +79,29 @@ def test_delete_creds(cred_storage: CredentialStorage) -> None:
     assert conf.get("auth", "keyring") == "automatic"
 
 
-def test_plaintext_fallback(cred_storage: CredentialStorage) -> None:
+def test_plaintext_fallback_requires_explicit_opt_in(
+    cred_storage: CredentialStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
     conf = MaestralConfig("test-config")
+    monkeypatch.delenv("MAESTRAL_ALLOW_PLAINTEXT_KEYRING", raising=False)
 
     cred_storage.set_keyring_backend(SecretServiceKeyring())
 
-    with mock.patch.object(
-        cred_storage.keyring, "set_password", side_effect=KeyringLocked("")
+    with (
+        mock.patch.object(cred_storage.keyring, "get_password", return_value=None),
+        mock.patch.object(
+            cred_storage.keyring, "set_password", side_effect=KeyringLocked("")
+        ),
     ):
-        cred_storage.save_creds("account_id", "token")
+        with pytest.raises(KeyringAccessError):
+            cred_storage.save_creds("account_id", "token")
+
+        assert isinstance(cred_storage.keyring, SecretServiceKeyring)
+        assert conf.get("auth", "keyring") != "keyrings.alt.file.PlaintextKeyring"
+
+        cred_storage.save_creds(
+            "account_id", "token", allow_plaintext_fallback=True
+        )
 
     assert isinstance(cred_storage.keyring, PlaintextKeyring)
     assert conf.get("auth", "keyring") == "keyrings.alt.file.PlaintextKeyring"

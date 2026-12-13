@@ -7,31 +7,37 @@ import enum
 # system imports
 import errno
 import gc
+import json
 import os
 import os.path as osp
 import random
+import shutil
+import signal
 import sqlite3
 import sys
 import threading
 import time
 import urllib.parse
+import uuid
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 from pprint import pformat
 from queue import Empty, Queue
-from stat import S_ISDIR, S_ISLNK
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import NamedTemporaryFile
 from threading import Condition, Event, RLock, current_thread
 from typing import (
     Any,
-    Callable,
-    Collection,
-    Iterable,
-    Iterator,
-    Sequence,
-    Type,
+    ParamSpec,
+    TypeGuard,
     TypeVar,
     cast,
     overload,
@@ -40,7 +46,6 @@ from typing import (
 # external imports
 import click
 from pathspec import PathSpec
-from typing_extensions import ParamSpec, TypeGuard
 from watchdog.events import (
     EVENT_TYPE_CREATED,
     EVENT_TYPE_DELETED,
@@ -62,7 +67,7 @@ from watchdog.events import (
 # local imports
 from . import notify
 from .client import DropboxClient
-from .config import MaestralConfig, MaestralState
+from .config import MaestralConfig, MaestralState, PersistentMutableSet
 from .constants import (
     EXCLUDED_DIR_NAMES,
     EXCLUDED_FILE_NAMES,
@@ -91,6 +96,7 @@ from .exceptions import (
     FolderConflictError,
     InvalidDbidError,
     IsAFolderError,
+    MaestralApiError,
     NoDropboxDirError,
     NotAFolderError,
     NotFoundError,
@@ -113,14 +119,17 @@ from .utils.appdirs import get_data_path
 from .utils.caches import LRUCache
 from .utils.integration import CPU_CORE_COUNT, cpu_usage_percent
 from .utils.path import (
-    content_hash,
+    content_hash_with_stat,
+    copy_file_metadata,
     delete,
     equal_but_for_unicode_norm,
     exists,
     generate_cc_name,
     get_existing_equivalent_paths,
+    get_inode_identity,
     get_symlink_target,
     getsize,
+    inode_identity_matches,
     is_child,
     is_equal_or_child,
     is_fs_case_sensitive,
@@ -131,6 +140,8 @@ from .utils.path import (
     normalize,
     normalize_case,
     normalize_unicode,
+    opener_no_symlink,
+    rename_noreplace,
     to_existing_unnormalized_path,
     walk,
 )
@@ -551,6 +562,68 @@ class ActivityTree(ActivityNode):
             return node
 
 
+_CORRUPT_SQLITE_PRIMARY_CODES: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_NOTADB,
+        sqlite3.SQLITE_FORMAT,
+    }
+)
+
+
+def _is_corrupt_sqlite_code(code: int | None) -> bool:
+    return code is not None and (code & 0xFF) in _CORRUPT_SQLITE_PRIMARY_CODES
+
+
+def _is_corrupt_db_error(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if _is_corrupt_sqlite_code(code):
+        return True
+    cause = exc.__cause__
+    if cause is not None and _is_corrupt_sqlite_code(
+        getattr(cause, "sqlite_errorcode", None)
+    ):
+        return True
+    return False
+
+
+_F_SETLEASE: int | None = getattr(fcntl, "F_SETLEASE", None) if fcntl else None
+_F_GETLEASE: int | None = getattr(fcntl, "F_GETLEASE", None) if fcntl else None
+_F_RDLCK: int | None = getattr(fcntl, "F_RDLCK", None) if fcntl else None
+_F_UNLCK: int | None = getattr(fcntl, "F_UNLCK", None) if fcntl else None
+_SIGIO: int | None = getattr(signal, "SIGIO", None)
+_LEASE_SIGNAL_WARNED: bool = False
+
+
+def _ensure_lease_signal_safe(logger: Any = None) -> bool:
+    """
+    Ensures Linux ``SIGIO`` lease-break signals cannot terminate the process.
+
+    Installs ``SIG_IGN`` on the main thread when the current disposition is
+    ``SIG_DFL``. Returns False (disabling best-effort kernel leases) if
+    ``SIGIO`` remains ``SIG_DFL`` and cannot be armed from a worker thread.
+    """
+    global _LEASE_SIGNAL_WARNED
+    if _SIGIO is None:
+        return False
+    cur = signal.getsignal(_SIGIO)
+    if cur is signal.SIG_IGN or callable(cur):
+        return True
+    if cur is signal.SIG_DFL and threading.current_thread() is threading.main_thread():
+        try:
+            signal.signal(_SIGIO, signal.SIG_IGN)
+            return True
+        except (ValueError, OSError):
+            return False
+    if not _LEASE_SIGNAL_WARNED:
+        _LEASE_SIGNAL_WARNED = True
+        if logger is not None:
+            logger.warning(
+                "SIGIO is SIG_DFL on a worker thread; best-effort kernel read leases disabled"
+            )
+    return False
+
+
 class SyncEngine:
     """Class that handles syncing with Dropbox
 
@@ -575,14 +648,27 @@ class SyncEngine:
 
         self._conf = MaestralConfig(self.config_name)
         self._state = MaestralState(self.config_name)
-        self.reload_cached_config()
+        self._pending_uploads: PersistentMutableSet[str] = PersistentMutableSet(
+            self._state, "sync", "pending_uploads"
+        )
+        self._pending_excluded_deletions: PersistentMutableSet[str] = (
+            PersistentMutableSet(self._state, "sync", "pending_excluded_deletions")
+        )
+        self._pending_excluded_paths_cache: set[str] = set()
+
+        # Synchronization (initialize locks before reload_cached_config so
+        # startup journal reconciliation can acquire sync_lock cleanly).
+        self.sync_lock = RLock()  # Upload and download cycles.
+        self._excluded_lock = RLock()  # Excluded-items & pending-exclusion state.
+        self._db_lock = RLock()  # DB access.
+        self._cache_lock = RLock()  # Cache directory lifecycle.
+        self._tree_traversal = RLock()  # Sync activity across multiple levels.
+
+        _ensure_lease_signal_safe(self._logger)
+        self.reload_cached_config(_reconcile_journals=False)
 
         self.desktop_notifier = desktop_notifier
 
-        # Synchronization
-        self.sync_lock = RLock()  # Upload and download cycles.
-        self._db_lock = RLock()  # DB access.
-        self._tree_traversal = RLock()  # Sync activity across multiple levels.
         max_parallel_downloads = self._conf.get("app", "max_parallel_downloads")
         self._parallel_down_semaphore = threading.Semaphore(max_parallel_downloads)
         max_parallel_uploads = self._conf.get("app", "max_parallel_uploads")
@@ -590,6 +676,7 @@ class SyncEngine:
 
         # Data structures for internal communication.
         self._cancel_requested = Event()
+        self._thread_cancel = threading.local()
 
         # Data structures for user information.
         self.activity = ActivityTree()
@@ -606,31 +693,83 @@ class SyncEngine:
 
         try:
             self._create_or_load_db()
-        except DatabaseError:
-            # Reading tables may fail if the DB was corrupted. This should happen very
-            # rarely, see https://sqlite.org/howtocorrupt.html. Attempt to recover by
-            # closing the corrupt connection, deleting DB files, reopening, and
-            # resetting sync state to trigger reindexing.
+        except DatabaseError as exc:
+            if not _is_corrupt_db_error(exc):
+                # Do not destroy the sync index on transient locking, I/O, disk-full,
+                # or permission errors.
+                try:
+                    self._connection.close()
+                except sqlite3.Error:
+                    pass
+                raise
 
-            self._logger.warning("Database error, resetting sync state")
+            # Confirmed SQLite corruption / non-database file: quarantine corrupt files
+            # where possible, reset sync state, and recreate a clean database.
+            self._logger.warning(
+                "Corrupt SQLite database detected (code=%s); quarantining and resetting sync state",
+                exc.sqlite_errorcode,
+            )
 
             try:
                 self._connection.close()
             except sqlite3.Error:
                 pass
 
-            self._state.reset_to_defaults("sync")
-            self.reload_cached_config()
-            delete(self._db_path)
-            delete(f"{self._db_path}-wal")
-            delete(f"{self._db_path}-shm")
+            # Quarantine corrupt DB files BEFORE resetting persistent sync cursors so
+            # a quarantine failure preserves both the original DB and saved cursors.
+            self._quarantine_corrupt_db()
+            self._reset_sync_state_preserving_exclusions()
+            self.reload_cached_config(_reconcile_journals=False)
 
             self._open_db()
             self._create_or_load_db()
 
+        # Reconcile any interrupted relocation journal now that the SQLite index
+        # is open and ready for indexed-entry verification.
+        try:
+            self._reconcile_relocation_journal()
+        except OSError as err:
+            self._logger.warning(
+                "Could not reconcile interrupted Dropbox relocation journal: %s", err
+            )
+        self._refresh_pending_excluded_cache()
+
         # Caches.
         self._case_conversion_cache = LRUCache(capacity=5000)
         self.clean_cache_dir(raise_error=False)
+
+    def _quarantine_corrupt_db(self) -> None:
+        stamp = int(time.time())
+        moved: list[tuple[str, str]] = []
+        current_path = self._db_path
+        current_target = f"{self._db_path}.corrupt.{stamp}"
+        try:
+            for path in (self._db_path, f"{self._db_path}-wal", f"{self._db_path}-shm"):
+                current_path = path
+                current_target = f"{path}.corrupt.{stamp}"
+                if not exists(path):
+                    continue
+                os.replace(path, current_target)
+                moved.append((path, current_target))
+        except OSError as err:
+            stranded: list[str] = []
+            for orig_path, q_path in reversed(moved):
+                try:
+                    os.replace(q_path, orig_path)
+                except OSError:
+                    stranded.append(q_path)
+            stranded_note = (
+                f" Stranded quarantined files: {', '.join(stranded)}."
+                if stranded
+                else " Moved files were restored to their original paths."
+            )
+            raise DatabaseError(
+                "Could not quarantine corrupt database",
+                f'Failed to quarantine corrupt database file "{current_path}" to '
+                f'"{current_target}" ({err.strerror or err}). '
+                f"The original database was preserved;{stranded_note} "
+                "Free space or fix permissions and move it aside manually.",
+            ) from err
 
     def _open_db(self) -> None:
         self._connection = sqlite3.connect(self._db_path, check_same_thread=False)
@@ -638,9 +777,18 @@ class SyncEngine:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA synchronous=NORMAL")
             self._connection.execute("PRAGMA busy_timeout=30000")
-        except sqlite3.DatabaseError:
-            # Defer corruption handling to _create_or_load_db() recovery path.
-            pass
+        except sqlite3.DatabaseError as exc:
+            if not _is_corrupt_db_error(exc):
+                try:
+                    self._connection.close()
+                except sqlite3.Error:
+                    pass
+                raise DatabaseError(
+                    "Database initialization error",
+                    str(exc) or "Could not configure SQLite database.",
+                    sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                ) from exc
+            # Defer confirmed corruption handling to _create_or_load_db() recovery path.
         self._db = Database(self._connection)
 
     def close(self) -> None:
@@ -655,18 +803,74 @@ class SyncEngine:
         with self._database_access():
             self._index_table = Manager(self._db, IndexEntry)
             self._history_table = Manager(self._db, SyncEvent)
+            # Migrate disposable hash_cache rows if upgrading from an older schema
+            # lacking (device, size, mtime_ns, ctime_ns) identity columns.
+            cols = {
+                row["name"]
+                for row in self._db.execute("PRAGMA table_info(hash_cache)").fetchall()
+            }
+            if cols and not {"device", "size", "mtime_ns", "ctime_ns"}.issubset(cols):
+                self._db.execute("DROP TABLE hash_cache")
             self._hash_table = Manager(self._db, HashCacheEntry)
-            self._sync_errors_table = Manager(self._db, SyncErrorEntry)
+            # Migrate legacy sync_errors table (single dbx_path_lower PK) to byte-safe
+            # per-direction BLOB error_key PK atomically inside one SQLite transaction.
+            err_cols = {
+                row["name"]
+                for row in self._db.execute("PRAGMA table_info(sync_errors)").fetchall()
+            }
+            if err_cols and "error_key" not in err_cols:
+                with self._db.transaction():
+                    old_rows = self._db.execute(
+                        "SELECT dbx_path, dbx_path_lower, dbx_path_from, "
+                        "dbx_path_from_lower, local_path, local_path_from, "
+                        "direction, title, message, type FROM sync_errors"
+                    ).fetchall()
+                    self._db.execute("ALTER TABLE sync_errors RENAME TO sync_errors_legacy")
+                    self._sync_errors_table = Manager(self._db, SyncErrorEntry)
+                    for row in old_rows:
+                        dir_bytes = str(row["direction"]).lower().encode("ascii")
+                        lower_raw = row["dbx_path_lower"]
+                        lower_bytes = (
+                            bytes(lower_raw)
+                            if isinstance(lower_raw, (bytes, bytearray, memoryview))
+                            else os.fsencode(str(lower_raw))
+                        )
+                        error_key_bytes = dir_bytes + b":" + lower_bytes
+                        self._db.execute(
+                            "INSERT INTO sync_errors "
+                            "(error_key, dbx_path, dbx_path_lower, dbx_path_from, "
+                            "dbx_path_from_lower, local_path, local_path_from, "
+                            "direction, title, message, type) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            error_key_bytes,
+                            row["dbx_path"],
+                            row["dbx_path_lower"],
+                            row["dbx_path_from"],
+                            row["dbx_path_from_lower"],
+                            row["local_path"],
+                            row["local_path_from"],
+                            row["direction"],
+                            row["title"],
+                            row["message"],
+                            row["type"],
+                        )
+                    self._db.execute("DROP TABLE sync_errors_legacy")
+            else:
+                self._sync_errors_table = Manager(self._db, SyncErrorEntry)
 
-    def reload_cached_config(self) -> None:
+    def reload_cached_config(self, *, _reconcile_journals: bool = True) -> None:
         """
         Reloads all config and state values that are otherwise cached by this class for
         faster access. Call this method if config or state values where modified
         directly instead of using :class:`SyncEngine` APIs.
         """
         self._dropbox_path: str = self._conf.get("sync", "path")
-        self._mignore_path: str = osp.join(self._dropbox_path, MIGNORE_FILE)
-        self._file_cache_path: str = osp.join(self._dropbox_path, FILE_CACHE)
+        self._mignore_path: str = (
+            osp.join(self._dropbox_path, MIGNORE_FILE) if self._dropbox_path else ""
+        )
+        self._file_cache_path: str = (
+            osp.join(self._dropbox_path, FILE_CACHE) if self._dropbox_path else ""
+        )
 
         self._excluded_items: set[str] = set(self._conf.get("sync", "excluded_items"))
         self._max_cpu_percent: float = (
@@ -677,6 +881,15 @@ class SyncEngine:
         self.fs_events.ignore_symlinks = self._ignore_symlinks
 
         self._is_fs_case_sensitive = self._check_fs_case_sensitive()
+        if _reconcile_journals:
+            try:
+                self._reconcile_relocation_journal()
+            except OSError as err:
+                self._logger.warning(
+                    "Could not reconcile interrupted Dropbox relocation journal: %s",
+                    err,
+                )
+            self._refresh_pending_excluded_cache()
 
         self.load_mignore_file()
 
@@ -706,10 +919,10 @@ class SyncEngine:
         path = osp.realpath(path)
 
         with self.sync_lock:
+            self._conf.set("sync", "path", path)
             self._dropbox_path = path
             self._mignore_path = osp.join(self._dropbox_path, MIGNORE_FILE)
             self._file_cache_path = osp.join(self._dropbox_path, FILE_CACHE)
-            self._conf.set("sync", "path", path)
 
             self._is_fs_case_sensitive = self._check_fs_case_sensitive()
 
@@ -762,21 +975,1255 @@ class SyncEngine:
     @excluded_items.setter
     def excluded_items(self, dbx_paths: Collection[str]) -> None:
         """Setter: excluded_items"""
+        with self._excluded_lock:
+            cleaned = self.clean_excluded_items_list(dbx_paths)
+            self._conf.set("sync", "excluded_items", list(cleaned))
+            self._excluded_items = cleaned
+            self._refresh_pending_excluded_cache()
+
+    @staticmethod
+    def _atomic_write_json(path: str, payload: Any) -> None:
+        """Atomically writes JSON to ``path`` with fsync and parent-dir fsync."""
+        parent = osp.dirname(path)
+        os.makedirs(parent, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            with NamedTemporaryFile(
+                "w",
+                dir=parent,
+                prefix=f".{osp.basename(path)}.",
+                suffix=".tmp",
+                delete=False,
+                encoding="utf-8",
+            ) as fh:
+                tmp_path = fh.name
+                json.dump(payload, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+            try:
+                dir_fd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _reset_sync_state_preserving_exclusions(self) -> None:
+        """Resets sync cursors and transient state while keeping pending exclusion records."""
+        preserved_exclusions = list(self._pending_excluded_deletions)
+        self._state.reset_to_defaults("sync")
+        if preserved_exclusions:
+            self._state.set("sync", "pending_excluded_deletions", preserved_exclusions)
+
+    @staticmethod
+    def _parse_pending_exclusion(raw: str) -> dict[str, Any]:
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("dbx_path"), str):
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+        return {"dbx_path": raw}
+
+    @staticmethod
+    def _format_pending_exclusion(rec: dict[str, Any]) -> str:
+        return json.dumps(rec, sort_keys=True)
+
+    def _iter_pending_exclusions(self) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (raw, self._parse_pending_exclusion(raw))
+            for raw in list(self._pending_excluded_deletions)
+        ]
+
+    def _refresh_pending_excluded_cache(self) -> None:
+        with self._excluded_lock:
+            active_paths: set[str] = set()
+            for _, rec in self._iter_pending_exclusions():
+                dbx_path = rec.get("dbx_path")
+                if (
+                    isinstance(dbx_path, str)
+                    and dbx_path
+                    and self.is_excluded_by_user(dbx_path)
+                ):
+                    active_paths.add(dbx_path)
+            self._pending_excluded_paths_cache = active_paths
+
+    def pending_excluded_deletion_paths(self) -> set[str]:
+        return set(self._pending_excluded_paths_cache)
+
+    def is_pending_excluded_deletion(self, dbx_path_lower: str) -> bool:
+        cache = self._pending_excluded_paths_cache
+        if not cache:
+            return False
+        if dbx_path_lower in cache:
+            return True
+        return any(is_child(dbx_path_lower, p) for p in cache)
+
+    def has_pending_excluded_cleanup_for(self, dbx_path_lower: str) -> bool:
+        if not self.is_excluded_by_user(dbx_path_lower):
+            return False
+        for _, rec in self._iter_pending_exclusions():
+            if not rec.get("preserve_local") and rec.get("dbx_path") == dbx_path_lower:
+                return True
+        return False
+
+    def has_preserved_local_exclusion_covering(self, dbx_path_lower: str) -> bool:
+        for _, rec in self._iter_pending_exclusions():
+            if not rec.get("preserve_local"):
+                continue
+            rec_dbx = rec.get("dbx_path")
+            if isinstance(rec_dbx, str) and (
+                is_equal_or_child(dbx_path_lower, rec_dbx)
+                or is_child(rec_dbx, dbx_path_lower)
+            ):
+                return True
+        return False
+
+    def has_pending_excluded_cleanup_covering(self, dbx_path_lower: str) -> bool:
+        for _, rec in self._iter_pending_exclusions():
+            rec_dbx = rec.get("dbx_path")
+            if isinstance(rec_dbx, str) and (
+                is_equal_or_child(dbx_path_lower, rec_dbx)
+                or is_child(rec_dbx, dbx_path_lower)
+            ):
+                return True
+        return False
+
+    def has_pending_excluded_descendant(self, dbx_path_lower: str) -> bool:
+        cache = self._pending_excluded_paths_cache
+        if not cache:
+            return False
+        return any(
+            is_equal_or_child(p, dbx_path_lower) or is_child(dbx_path_lower, p)
+            for p in cache
+        )
+
+    # ==== Dropbox relocation journal ==================================================
+
+    def _relocation_journal_path(self) -> str:
+        return get_data_path("maestral", f"{self.config_name}.relocation_journal.json")
+
+    @staticmethod
+    def _dir_matches_identity(
+        path: str,
+        expected_identity: Any,
+        expected_mtime_ns: int | None = None,
+    ) -> bool:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if not S_ISDIR(st.st_mode):
+            return False
+        if expected_identity is not None:
+            actual_id = get_inode_identity(path, st)
+            if not inode_identity_matches(expected_identity, actual_id):
+                return False
+        if expected_mtime_ns is not None and st.st_mtime_ns != expected_mtime_ns:
+            return False
+        return True
+
+    def write_relocation_journal(
+        self,
+        old_path: str,
+        new_path: str,
+        *,
+        phase: str,
+        old_identity: Any,
+        expected_new_identity: Any = None,
+        tmp_dest: str | None = None,
+        old_stage: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "old_path": old_path,
+            "new_path": new_path,
+            "phase": phase,
+            "old_identity": list(old_identity) if old_identity is not None else None,
+            "expected_new_identity": (
+                list(expected_new_identity) if expected_new_identity is not None else None
+            ),
+            "tmp_dest": tmp_dest,
+            "old_stage": old_stage,
+        }
+        self._atomic_write_json(self._relocation_journal_path(), payload)
+
+    def clear_relocation_journal(self) -> None:
+        try:
+            os.unlink(self._relocation_journal_path())
+        except OSError:
+            pass
+
+    def has_unresolved_relocation_journal(self) -> bool:
+        """Returns True if an interrupted Dropbox root relocation journal is still on disk."""
+        return exists(self._relocation_journal_path())
+
+    def ensure_relocation_reconciled(self) -> None:
+        """
+        Attempts to reconcile any persisted relocation journal and raises
+        :exc:`NoDropboxDirError` if authoritative root ownership cannot be
+        established.
+        """
+        if not self.has_unresolved_relocation_journal():
+            return
+        jpath = self._relocation_journal_path()
         with self.sync_lock:
-            self._excluded_items = self.clean_excluded_items_list(dbx_paths)
-            self._conf.set("sync", "excluded_items", list(self._excluded_items))
+            try:
+                self._reconcile_relocation_journal()
+            except OSError as err:
+                raise NoDropboxDirError(
+                    "Interrupted Dropbox folder relocation",
+                    "Could not finish recovering from an interrupted Dropbox folder "
+                    f'move ({err}). Recovery journal: "{jpath}". '
+                    "Sync is paused until recovery succeeds.",
+                ) from err
+            if self.has_unresolved_relocation_journal():
+                raise NoDropboxDirError(
+                    "Interrupted Dropbox folder relocation",
+                    "An interrupted Dropbox folder move left ambiguous source and "
+                    "destination directories. Sync is blocked to prevent unintended "
+                    "remote deletions; verify which Dropbox directory is complete, "
+                    f'remove the incomplete copy, and clear "{jpath}" before resuming.',
+                )
+
+    def _quarantine_malformed_relocation_journal(self, path: str, reason: str) -> None:
+        quarantine = f"{path}.corrupt.{int(time.time())}"
+        try:
+            os.replace(path, quarantine)
+            note = f'Quarantined to "{quarantine}".'
+        except OSError:
+            note = f'Journal left at "{path}".'
+        raise OSError(errno.EIO, f"Malformed relocation journal ({reason}). {note}", path)
+
+    def _reconcile_relocation_journal(self) -> None:
+        """
+        Recovers from an interrupted Dropbox root relocation. Leaves the journal
+        intact (blocking sync) whenever both roots exist or authoritative ownership
+        cannot be proven.
+        """
+        path = self._relocation_journal_path()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                journal = json.load(fh)
+        except FileNotFoundError:
+            return
+        except (ValueError, TypeError) as err:
+            self._quarantine_malformed_relocation_journal(path, str(err))
+            return
+
+        if not isinstance(journal, dict):
+            self._quarantine_malformed_relocation_journal(path, "expected JSON object")
+            return
+
+        old_path = str(journal.get("old_path", ""))
+        new_path = str(journal.get("new_path", ""))
+        phase = str(journal.get("phase", ""))
+        old_identity = journal.get("old_identity")
+        expected_new_identity = journal.get("expected_new_identity")
+        tmp_dest = (
+            str(journal["tmp_dest"]) if isinstance(journal.get("tmp_dest"), str) else None
+        )
+        old_stage = (
+            str(journal["old_stage"])
+            if isinstance(journal.get("old_stage"), str)
+            else None
+        )
+        if not old_path or not new_path:
+            self.clear_relocation_journal()
+            return
+
+        old_exists = exists(old_path)
+        new_exists = exists(new_path)
+        new_is_dir = isdir(new_path)
+
+        def _adopt_new_root() -> None:
+            conf_path = str(self._conf.get("sync", "path") or "")
+            if (
+                osp.normpath(self._dropbox_path or "") != osp.normpath(new_path)
+                or osp.normpath(conf_path) != osp.normpath(new_path)
+            ):
+                self._conf.set("sync", "path", new_path)
+                self._dropbox_path = new_path
+                self._mignore_path = osp.join(new_path, MIGNORE_FILE)
+                self._file_cache_path = osp.join(new_path, FILE_CACHE)
+                self._is_fs_case_sensitive = self._check_fs_case_sensitive()
+            if old_stage and isdir(old_stage):
+                if (
+                    not self._remove_verified_relocation_source(old_stage, new_path)
+                    and not self._relocation_dest_covers_indexed_stage(
+                        old_stage, new_path
+                    )
+                ):
+                    return
+            if tmp_dest and exists(tmp_dest):
+                shutil.rmtree(tmp_dest, ignore_errors=True)
+            if expected_new_identity is not None and not self._dir_matches_identity(
+                new_path, expected_new_identity
+            ):
+                return
+            self.clear_relocation_journal()
+
+        if phase == "renaming":
+            if (
+                not old_exists
+                and new_is_dir
+                and self._dir_matches_identity(new_path, expected_new_identity)
+            ):
+                _adopt_new_root()
+            elif (
+                not new_exists
+                and isdir(old_path)
+                and self._dir_matches_identity(old_path, old_identity)
+            ):
+                self.clear_relocation_journal()
+            return
+
+        if phase == "copying":
+            if (
+                not new_exists
+                and isdir(old_path)
+                and self._dir_matches_identity(old_path, old_identity)
+            ):
+                if tmp_dest and exists(tmp_dest):
+                    shutil.rmtree(tmp_dest, ignore_errors=True)
+                self.clear_relocation_journal()
+            elif (
+                not old_exists
+                and not new_exists
+                and old_stage
+                and isdir(old_stage)
+                and self._dir_matches_identity(old_stage, old_identity)
+            ):
+                try:
+                    rename_noreplace(old_stage, old_path)
+                except OSError:
+                    return
+                if tmp_dest and exists(tmp_dest):
+                    shutil.rmtree(tmp_dest, ignore_errors=True)
+                self.clear_relocation_journal()
+            return
+
+        if phase == "committed":
+            stage_ok = True
+            if old_stage and isdir(old_stage) and self._dir_matches_identity(
+                old_stage, old_identity
+            ):
+                stage_ok = self._relocation_dest_covers_indexed_stage(
+                    old_stage, new_path
+                )
+            if (
+                not old_exists
+                and new_is_dir
+                and stage_ok
+                and self._dir_matches_identity(new_path, expected_new_identity)
+            ):
+                _adopt_new_root()
+            return
+
+    def _relocation_dest_covers_indexed_stage(
+        self, old_stage: str, new_root: str
+    ) -> bool:
+        """
+        Returns True ONLY if every indexed file, symlink, and directory still
+        present in ``old_stage`` also exists with matching type in ``new_root``.
+        """
+        if not old_stage or not isdir(old_stage):
+            return True
+        stack = [(old_stage, "")]
+        while stack:
+            cur_abs, cur_rel = stack.pop()
+            try:
+                with os.scandir(cur_abs) as it:
+                    entries = list(it)
+            except OSError:
+                return False
+            for entry in entries:
+                if entry.name == FILE_CACHE and not cur_rel:
+                    continue
+                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return False
+                if not is_supported_item_mode(st.st_mode):
+                    continue
+                dbx_lower = normalize("/" + child_rel.replace(osp.sep, "/"))
+                dst_abs = osp.join(new_root, child_rel)
+                if S_ISDIR(st.st_mode):
+                    if self.get_index_entry(dbx_lower) is not None:
+                        try:
+                            if not S_ISDIR(os.lstat(dst_abs).st_mode):
+                                return False
+                        except OSError:
+                            return False
+                    stack.append((entry.path, child_rel))
+                else:
+                    if self.get_index_entry(dbx_lower) is None:
+                        continue
+                    try:
+                        dst_st = os.lstat(dst_abs)
+                    except OSError:
+                        return False
+                    if S_ISLNK(st.st_mode) and not S_ISLNK(dst_st.st_mode):
+                        return False
+                    if S_ISREG(st.st_mode) and not S_ISREG(dst_st.st_mode):
+                        return False
+        return True
+
+    def _verify_cross_fs_copy(self, src_root: str, dst_root: str) -> None:
+        """
+        Verifies every supported regular file and symlink under ``src_root`` has
+        an identical counterpart under ``dst_root`` and no active writer holds a
+        source file open (best-effort ``F_SETLEASE`` probe; works on both Linux
+        and macOS without requiring leases).
+        """
+        stack = [(src_root, "")]
+        while stack:
+            cur_src, cur_rel = stack.pop()
+            with os.scandir(cur_src) as it:
+                entries = list(it)
+            for entry in entries:
+                if entry.name == FILE_CACHE and not cur_rel:
+                    excl_dir = osp.join(entry.path, "excluded_cleanup")
+                    if isdir(excl_dir):
+                        for excl_path, excl_st in walk(excl_dir):
+                            if S_ISREG(excl_st.st_mode) and self._has_active_writer(
+                                excl_path
+                            ):
+                                raise MaestralApiError(
+                                    "Cannot move Dropbox folder while files are open for writing",
+                                    f'Pending excluded file "{osp.relpath(excl_path, src_root)}" '
+                                    "is currently open for writing.",
+                                )
+                    continue
+                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
+                src_abs = entry.path
+                dst_abs = osp.join(dst_root, child_rel)
+                st = entry.stat(follow_symlinks=False)
+                if not is_supported_item_mode(st.st_mode):
+                    continue
+                if S_ISDIR(st.st_mode):
+                    if not isdir(dst_abs):
+                        raise MaestralApiError(
+                            "Cross-filesystem copy incomplete",
+                            f'Copied directory "{child_rel}" is missing in destination.',
+                        )
+                    stack.append((src_abs, child_rel))
+                elif S_ISLNK(st.st_mode):
+                    try:
+                        dst_st = os.lstat(dst_abs)
+                        if not S_ISLNK(dst_st.st_mode) or os.readlink(
+                            src_abs
+                        ) != os.readlink(dst_abs):
+                            raise MaestralApiError(
+                                "Cross-filesystem copy changed",
+                                f'Symlink "{child_rel}" changed during move.',
+                            )
+                    except OSError as err:
+                        raise MaestralApiError(
+                            "Cross-filesystem copy incomplete",
+                            f'Could not verify symlink "{child_rel}": {err}',
+                        ) from err
+                elif S_ISREG(st.st_mode):
+                    if self._has_active_writer(src_abs):
+                        raise MaestralApiError(
+                            "Cannot move Dropbox folder while files are open for writing",
+                            f'File "{child_rel}" is currently open for writing.',
+                        )
+                    try:
+                        dst_st = os.lstat(dst_abs)
+                    except OSError as err:
+                        raise MaestralApiError(
+                            "Cross-filesystem copy incomplete",
+                            f'Copied file "{child_rel}" is missing in destination.',
+                        ) from err
+                    if not S_ISREG(dst_st.st_mode) or dst_st.st_size != st.st_size:
+                        raise MaestralApiError(
+                            "Cross-filesystem copy changed",
+                            f'File "{child_rel}" changed size during move.',
+                        )
+                    src_h, _ = content_hash_with_stat(src_abs)
+                    dst_h, _ = content_hash_with_stat(dst_abs)
+                    if src_h is None or dst_h is None or src_h != dst_h:
+                        raise MaestralApiError(
+                            "Cross-filesystem copy changed",
+                            f'File "{child_rel}" content changed during move.',
+                        )
+
+    def _remove_verified_relocation_source(self, old_stage: str, new_root: str) -> bool:
+        """
+        Post-order removes files from ``old_stage`` ONLY when a matching file exists
+        in ``new_root`` and no active writer holds the source file open.
+        Returns ``True`` if ``old_stage`` was completely removed, ``False`` if any
+        file or directory had to be preserved.
+        """
+        if not exists(old_stage):
+            return True
+
+        def _prune(cur_abs: str, cur_rel: str) -> bool:
+            preserved = False
+            try:
+                with os.scandir(cur_abs) as it:
+                    entries = list(it)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            for entry in entries:
+                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    preserved = True
+                    continue
+                if entry.name == FILE_CACHE and not cur_rel:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                    continue
+                if S_ISDIR(st.st_mode):
+                    if not _prune(entry.path, child_rel):
+                        preserved = True
+                elif not is_supported_item_mode(st.st_mode):
+                    preserved = True
+                elif S_ISLNK(st.st_mode):
+                    dst_abs = osp.join(new_root, child_rel)
+                    try:
+                        if S_ISLNK(os.lstat(dst_abs).st_mode) and os.readlink(
+                            entry.path
+                        ) == os.readlink(dst_abs):
+                            os.unlink(entry.path)
+                        else:
+                            preserved = True
+                    except OSError:
+                        preserved = True
+                elif S_ISREG(st.st_mode):
+                    dst_abs = osp.join(new_root, child_rel)
+                    try:
+                        dst_st = os.lstat(dst_abs)
+                    except OSError:
+                        preserved = True
+                        continue
+                    if not S_ISREG(dst_st.st_mode) or dst_st.st_size != st.st_size:
+                        preserved = True
+                        continue
+                    try:
+                        dst_h, dst_hashed_st = content_hash_with_stat(dst_abs)
+                    except OSError:
+                        preserved = True
+                        continue
+                    if dst_h is None or dst_hashed_st is None:
+                        preserved = True
+                        continue
+                    try:
+                        src_h, src_st = content_hash_with_stat(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        preserved = True
+                        continue
+                    if src_h is None or src_st is None or src_h != dst_h:
+                        preserved = True
+                        continue
+                    flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                    )
+                    try:
+                        fd = os.open(entry.path, flags)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        preserved = True
+                        continue
+                    try:
+                        fd_st = os.fstat(fd)
+                        if not S_ISREG(fd_st.st_mode) or (
+                            fd_st.st_dev,
+                            fd_st.st_ino,
+                            fd_st.st_size,
+                            fd_st.st_mtime_ns,
+                            fd_st.st_ctime_ns,
+                        ) != (
+                            src_st.st_dev,
+                            src_st.st_ino,
+                            src_st.st_size,
+                            src_st.st_mtime_ns,
+                            src_st.st_ctime_ns,
+                        ):
+                            preserved = True
+                            continue
+                        with self._best_effort_read_lease(fd) as active_writer:
+                            if active_writer:
+                                preserved = True
+                                continue
+                            try:
+                                cur_dst_st = os.lstat(dst_abs)
+                            except OSError:
+                                preserved = True
+                                continue
+                            if not S_ISREG(cur_dst_st.st_mode) or (
+                                cur_dst_st.st_dev,
+                                cur_dst_st.st_ino,
+                                cur_dst_st.st_size,
+                                cur_dst_st.st_mtime_ns,
+                                cur_dst_st.st_ctime_ns,
+                            ) != (
+                                dst_hashed_st.st_dev,
+                                dst_hashed_st.st_ino,
+                                dst_hashed_st.st_size,
+                                dst_hashed_st.st_mtime_ns,
+                                dst_hashed_st.st_ctime_ns,
+                            ):
+                                preserved = True
+                                continue
+                            cur_st = os.lstat(entry.path)
+                            if (
+                                cur_st.st_dev,
+                                cur_st.st_ino,
+                                cur_st.st_size,
+                                cur_st.st_mtime_ns,
+                                cur_st.st_ctime_ns,
+                            ) != (
+                                src_st.st_dev,
+                                src_st.st_ino,
+                                src_st.st_size,
+                                src_st.st_mtime_ns,
+                                src_st.st_ctime_ns,
+                            ):
+                                preserved = True
+                                continue
+                            os.unlink(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        preserved = True
+                    finally:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+            if preserved:
+                return False
+            try:
+                os.rmdir(cur_abs)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+
+        return _prune(old_stage, "")
+
+    # ==== Excluded-folder local cleanup ===============================================
+
+    def resolve_excluded_local_target(self, dbx_path_lower: str) -> str | None:
+        """
+        Resolves and validates the local path corresponding to an excluded Dropbox
+        path, guaranteeing the result lies strictly inside ``self.dropbox_path``
+        and rejecting ambiguous case or Unicode normalization duplicates.
+        """
+        validated = self.validate_excluded_path(dbx_path_lower)
+        if not self.dropbox_path:
+            return None
+        norm_root = osp.normpath(self.dropbox_path)
+        matches = get_existing_equivalent_paths(validated, root=norm_root)
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise PathError(
+                "Ambiguous excluded path",
+                f'Multiple local items match "{validated}": {matches!r}. '
+                "Resolve case or Unicode normalization duplicates before excluding.",
+                dbx_path=validated,
+            )
+        norm_local = osp.normpath(matches[0])
+        if not is_child(norm_local, norm_root, self.is_fs_case_sensitive):
+            raise ValueError(
+                f'Refusing to delete path outside Dropbox root: "{norm_local}"'
+            )
+        return norm_local
+
+    def _delete_excluded_tree_best_effort(self, target_path: str) -> OSError | None:
+        """
+        Post-order deletes an excluded file/directory tree while skipping special
+        files (sockets, FIFOs, devices) and preserving files with an active open
+        writer (Linux ``EAGAIN``). On macOS or foreign-owned Linux files where
+        ``F_SETLEASE`` is unavailable, unlinks cleanly without retaining forever.
+        """
+        first_err: OSError | None = None
+
+        def _walk_delete(cur_path: str) -> bool:
+            nonlocal first_err
+            try:
+                st = os.lstat(cur_path)
+            except FileNotFoundError:
+                return True
+            except OSError as err:
+                if first_err is None:
+                    first_err = err
+                return False
+
+            if not is_supported_item_mode(st.st_mode):
+                # Skip special files (sockets/FIFOs/devices) per skip-special-files invariant.
+                return False
+
+            if S_ISDIR(st.st_mode):
+                all_removed = True
+                try:
+                    with os.scandir(cur_path) as it:
+                        entries = list(it)
+                except FileNotFoundError:
+                    return True
+                except OSError as err:
+                    if first_err is None:
+                        first_err = err
+                    return False
+                for entry in entries:
+                    if not _walk_delete(entry.path):
+                        all_removed = False
+                if not all_removed:
+                    return False
+                try:
+                    os.rmdir(cur_path)
+                    return True
+                except FileNotFoundError:
+                    return True
+                except OSError as err:
+                    if first_err is None:
+                        first_err = err
+                    return False
+
+            if S_ISLNK(st.st_mode):
+                try:
+                    os.unlink(cur_path)
+                    return True
+                except FileNotFoundError:
+                    return True
+                except OSError as err:
+                    if first_err is None:
+                        first_err = err
+                    return False
+
+            if S_ISREG(st.st_mode):
+                if self._has_active_writer(cur_path):
+                    if first_err is None:
+                        first_err = OSError(
+                            errno.EBUSY,
+                            "Excluded file is currently open for writing",
+                            cur_path,
+                        )
+                    return False
+                try:
+                    os.unlink(cur_path)
+                    return True
+                except FileNotFoundError:
+                    return True
+                except OSError as err:
+                    if first_err is None:
+                        first_err = err
+                    return False
+            return False
+
+        _walk_delete(target_path)
+        return first_err
+
+    def register_pending_excluded_deletion(
+        self, dbx_path_lower: str, norm_local: str
+    ) -> str:
+        """Registers an in-place pending exclusion cleanup marker before committing config."""
+        validated = self.validate_excluded_path(dbx_path_lower)
+        rel_path = osp.relpath(norm_local, self.dropbox_path)
+        rec = {
+            "id": uuid.uuid4().hex,
+            "dbx_path": validated,
+            "rel_path": rel_path,
+        }
+        raw_rec = self._format_pending_exclusion(rec)
+        self._pending_excluded_deletions.add(raw_rec)
+        self._refresh_pending_excluded_cache()
+        return raw_rec
+
+    def discard_pending_excluded_deletion(self, raw_rec: str) -> None:
+        """Discards a previously registered pending exclusion cleanup marker."""
+        self._pending_excluded_deletions.discard(raw_rec)
+        self._refresh_pending_excluded_cache()
+
+    def remove_excluded_local_path(
+        self,
+        dbx_path_lower: str,
+        *,
+        norm_local: str | None = None,
+        existing_marker: str | None = None,
+        raise_on_error: bool = True,
+    ) -> None:
+        """
+        Safely deletes the local copy of an excluded Dropbox path and removes its
+        index/error entries. Stages into ``.maestral.cache/excluded_cleanup/`` on
+        the same filesystem so interrupted removals resume cleanly.
+        """
+        validated = self.validate_excluded_path(dbx_path_lower)
+        if norm_local is None:
+            norm_local = self.resolve_excluded_local_target(validated)
+        else:
+            norm_root = osp.normpath(self.dropbox_path)
+            if not is_child(
+                osp.normpath(norm_local), norm_root, self.is_fs_case_sensitive
+            ):
+                raise ValueError(
+                    f'Refusing to delete path outside Dropbox root: "{norm_local}"'
+                )
+
+        self.remove_node_from_index(validated)
+        self.clear_sync_errors_for_path(validated, recursive=True)
+
+        if norm_local is None or not exists(norm_local):
+            if existing_marker is not None:
+                self.discard_pending_excluded_deletion(existing_marker)
+            return
+
+        rel_path = osp.relpath(norm_local, self.dropbox_path)
+        rec_id = uuid.uuid4().hex
+        staged_path: str | None = None
+        raw_rec: str | None = None
+
+        # Attempt atomic stage into .maestral.cache/excluded_cleanup/<id>.
+        try:
+            self.ensure_cache_dir_present()
+            stage_root = osp.join(self.file_cache_path, "excluded_cleanup")
+            self._makedirs_inside_dropbox(stage_root)
+            cand_staged = osp.join(stage_root, rec_id)
+            rec: dict[str, Any] = {
+                "id": rec_id,
+                "dbx_path": validated,
+                "rel_path": rel_path,
+                "staged_name": rec_id,
+            }
+            raw_rec = self._format_pending_exclusion(rec)
+            if existing_marker is not None:
+                self._pending_excluded_deletions.replace([existing_marker], [raw_rec])
+            else:
+                self._pending_excluded_deletions.add(raw_rec)
+            self._refresh_pending_excluded_cache()
+            ev_cls = DirDeletedEvent if isdir(norm_local) else FileDeletedEvent
+            with self.fs_events.ignore(ev_cls(norm_local)):
+                os.rename(norm_local, cand_staged)
+            staged_path = cand_staged
+            existing_marker = None
+        except FileNotFoundError:
+            if not isdir(self.dropbox_path):
+                if raw_rec is not None:
+                    if existing_marker is not None:
+                        self._pending_excluded_deletions.replace(
+                            [raw_rec], [existing_marker]
+                        )
+                    else:
+                        self._pending_excluded_deletions.discard(raw_rec)
+                    self._refresh_pending_excluded_cache()
+                raise NoDropboxDirError(
+                    "Local Dropbox directory is missing",
+                    f'Cannot access Dropbox directory "{self.dropbox_path}".',
+                )
+            to_remove = [x for x in (raw_rec, existing_marker) if x is not None]
+            if to_remove:
+                self._pending_excluded_deletions.replace(to_remove, [])
+                self._refresh_pending_excluded_cache()
+            return
+        except OSError as stage_err:
+            if raw_rec is not None:
+                if existing_marker is not None:
+                    self._pending_excluded_deletions.replace([raw_rec], [existing_marker])
+                else:
+                    self._pending_excluded_deletions.discard(raw_rec)
+                self._refresh_pending_excluded_cache()
+                raw_rec = None
+            if stage_err.errno != errno.EXDEV:
+                # Fall back to direct in-place delete if staging dir failed.
+                staged_path = None
+
+        if staged_path is not None:
+            del_err = self._delete_excluded_tree_best_effort(staged_path)
+            if del_err is None or not exists(staged_path):
+                if raw_rec is not None:
+                    self._pending_excluded_deletions.discard(raw_rec)
+                    self._refresh_pending_excluded_cache()
+                try:
+                    os.rmdir(osp.join(self.file_cache_path, "excluded_cleanup"))
+                except OSError:
+                    pass
+                return
+            if raise_on_error:
+                raise os_to_maestral_error(
+                    del_err, dbx_path=validated, local_path=norm_local
+                )
+            return
+
+        # In-place fallback (EXDEV submount or cache unavailable).
+        in_place_raw = existing_marker
+        if in_place_raw is None:
+            in_place_raw = self.register_pending_excluded_deletion(
+                validated, norm_local
+            )
+        ev_cls = DirDeletedEvent if isdir(norm_local) else FileDeletedEvent
+        with self.fs_events.ignore(ev_cls(norm_local)):
+            del_err = self._delete_excluded_tree_best_effort(norm_local)
+        if del_err is None or not exists(norm_local):
+            self.discard_pending_excluded_deletion(in_place_raw)
+            return
+        if raise_on_error:
+            raise os_to_maestral_error(
+                del_err, dbx_path=validated, local_path=norm_local
+            )
+
+    def resume_pending_excluded_deletions(
+        self, *, only_path: str | None = None, raise_on_error: bool = False
+    ) -> None:
+        """Resumes any interrupted staged/in-place excluded local cleanups."""
+        with self.sync_lock:
+            if not self._pending_excluded_deletions:
+                return
+            if self.has_unresolved_relocation_journal():
+                return
+            if not self.dropbox_path or not isdir(self.dropbox_path):
+                return
+            for raw_rec, rec in self._iter_pending_exclusions():
+                if rec.get("preserve_local"):
+                    continue
+                dbx_path = str(rec.get("dbx_path", ""))
+                if not dbx_path or not self.is_excluded_by_user(dbx_path):
+                    # Config exclusion was rolled back or removed; never delete
+                    # non-excluded local data. Best-effort restore any staged tree.
+                    staged_name = rec.get("staged_name")
+                    rel_path = str(rec.get("rel_path", ""))
+                    if (
+                        isinstance(staged_name, str)
+                        and staged_name
+                        and rel_path
+                        and self.dropbox_path
+                    ):
+                        staged_abs = osp.join(
+                            self.file_cache_path, "excluded_cleanup", staged_name
+                        )
+                        orig_abs = osp.join(self.dropbox_path, rel_path)
+                        if exists(staged_abs) and not exists(orig_abs):
+                            try:
+                                self._makedirs_inside_dropbox(osp.dirname(orig_abs))
+                                move(
+                                    staged_abs,
+                                    orig_abs,
+                                    raise_error=False,
+                                    overwrite=False,
+                                )
+                            except OSError:
+                                pass
+                    self._pending_excluded_deletions.discard(raw_rec)
+                    continue
+                if only_path is not None and dbx_path != only_path:
+                    continue
+                staged_name = rec.get("staged_name")
+                if isinstance(staged_name, str) and staged_name:
+                    target = osp.join(
+                        self.file_cache_path, "excluded_cleanup", staged_name
+                    )
+                else:
+                    rel_path = str(rec.get("rel_path", ""))
+                    if not rel_path:
+                        self._pending_excluded_deletions.discard(raw_rec)
+                        continue
+                    target = osp.join(self.dropbox_path, rel_path)
+                if not exists(target):
+                    self._pending_excluded_deletions.discard(raw_rec)
+                    continue
+                err = self._delete_excluded_tree_best_effort(target)
+                if err is None or not exists(target):
+                    self._pending_excluded_deletions.discard(raw_rec)
+                elif raise_on_error:
+                    raise os_to_maestral_error(err, dbx_path=dbx_path, local_path=target)
+            self._refresh_pending_excluded_cache()
+            try:
+                os.rmdir(osp.join(self.file_cache_path, "excluded_cleanup"))
+            except OSError:
+                pass
+
+    def _find_case_equivalent_dirs(
+        self, base_root: str, segs: list[str], dbx_path_for_err: str
+    ) -> list[str]:
+        """Walks ``segs`` segment-by-segment under ``base_root`` matching case/Unicode equivalents."""
+        if not base_root or not isdir(base_root):
+            return []
+        cur_dirs: list[str] = [base_root]
+        for seg in segs:
+            seg_norm = normalize(seg)
+            next_dirs: list[str] = []
+            for cur in cur_dirs:
+                try:
+                    with os.scandir(cur) as sit:
+                        for se in sit:
+                            if normalize(se.name) != seg_norm:
+                                continue
+                            try:
+                                if se.is_dir(follow_symlinks=False):
+                                    next_dirs.append(se.path)
+                            except OSError as err:
+                                if err.errno not in (errno.ENOENT, errno.ENOTDIR):
+                                    raise os_to_maestral_error(
+                                        err,
+                                        dbx_path=dbx_path_for_err,
+                                        local_path=se.path,
+                                    )
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as err:
+                    raise os_to_maestral_error(
+                        err, dbx_path=dbx_path_for_err, local_path=cur
+                    )
+            cur_dirs = next_dirs
+            if not cur_dirs:
+                break
+        return cur_dirs
+
+    def get_local_excluded_direct_children(self, folder_norm: str) -> dict[str, bool]:
+        """
+        Returns direct child paths (normalized Dropbox path -> is_dir) present
+        locally under any physical case-equivalent directory matching ``folder_norm``
+        (and any still-staged excluded tree for ``folder_norm``). Propagates
+        permission errors instead of silently exposing excluded siblings.
+        """
+        children: dict[str, bool] = {}
+
+        def _record(child_dbx: str, is_d: bool) -> None:
+            key = normalize(child_dbx)
+            children[key] = children.get(key, False) or is_d
+
+        def _scan_dir(target: str) -> None:
+            try:
+                with os.scandir(target) as it:
+                    for entry in it:
+                        _record(
+                            f"{folder_norm}/{entry.name}",
+                            entry.is_dir(follow_symlinks=False),
+                        )
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as err:
+                raise os_to_maestral_error(
+                    err, dbx_path=folder_norm, local_path=target
+                )
+
+        # Check any staged excluded tree for this folder (with case-equivalent segment walk).
+        for _, rec in self._iter_pending_exclusions():
+            staged_name = rec.get("staged_name")
+            rec_dbx = str(rec.get("dbx_path", ""))
+            if not (isinstance(staged_name, str) and staged_name and rec_dbx):
+                continue
+            if not is_equal_or_child(folder_norm, rec_dbx):
+                continue
+            staged_root = osp.join(self.file_cache_path, "excluded_cleanup", staged_name)
+            rel_segs = [
+                s for s in removeprefix(folder_norm, rec_dbx).strip("/").split("/") if s
+            ]
+            for staged_target in self._find_case_equivalent_dirs(
+                staged_root, rel_segs, folder_norm
+            ):
+                _scan_dir(staged_target)
+
+        # Walk segment-by-segment under dropbox_path to find ALL case-equivalent dirs.
+        segs = [s for s in folder_norm.strip("/").split("/") if s]
+        for local_folder in self._find_case_equivalent_dirs(
+            self.dropbox_path, segs, folder_norm
+        ):
+            _scan_dir(local_folder)
+
+        return children
+
+    def register_preserved_local_exclusions(
+        self, preserve_local_siblings: Collection[str], new_excluded_items: set[str]
+    ) -> list[str]:
+        """Persists ``preserve_local=True`` markers before committing ``excluded_items``."""
+        existing = set(self._pending_excluded_deletions)
+        to_add: list[str] = []
+        for sib in preserve_local_siblings:
+            sib_norm = normalize(sib.rstrip("/"))
+            if any(is_equal_or_child(sib_norm, ex) for ex in new_excluded_items):
+                marker = self._format_pending_exclusion(
+                    {"dbx_path": sib_norm, "preserve_local": True}
+                )
+                if marker not in existing and marker not in to_add:
+                    to_add.append(marker)
+        if to_add:
+            self._pending_excluded_deletions.replace([], to_add)
+            self._refresh_pending_excluded_cache()
+        return to_add
+
+    def update_pending_exclusions_for_include(
+        self,
+        new_excluded_items: set[str],
+        included_paths: Collection[str],
+        *,
+        preserve_local_siblings: Collection[str] = (),
+    ) -> None:
+        """
+        Updates pending exclusion records after an inclusion change:
+        - Discards records that are no longer covered by ``new_excluded_items``
+          (best-effort restoring any still-staged tree if its path was included).
+        - Marks local excluded siblings split out by a partial include as
+          ``preserve_local=True`` so selective-sync conflict handling never
+          renames and uploads private local files.
+        """
+        inc_set = {normalize(p.rstrip("/")) for p in included_paths if p}
+        for raw_rec, rec in self._iter_pending_exclusions():
+            rec_dbx = str(rec.get("dbx_path", ""))
+            still_excluded = any(
+                is_equal_or_child(rec_dbx, ex) for ex in new_excluded_items
+            )
+            explicitly_inc = any(is_equal_or_child(rec_dbx, p) for p in inc_set)
+            if not still_excluded or explicitly_inc:
+                staged_name = rec.get("staged_name")
+                rel_path = str(rec.get("rel_path", ""))
+                if (
+                    isinstance(staged_name, str)
+                    and staged_name
+                    and rel_path
+                    and self.dropbox_path
+                ):
+                    staged_abs = osp.join(
+                        self.file_cache_path, "excluded_cleanup", staged_name
+                    )
+                    orig_abs = osp.join(self.dropbox_path, rel_path)
+                    if exists(staged_abs) and not exists(orig_abs):
+                        try:
+                            self._makedirs_inside_dropbox(osp.dirname(orig_abs))
+                            move(staged_abs, orig_abs, raise_error=False, overwrite=False)
+                        except OSError:
+                            pass
+                self._pending_excluded_deletions.discard(raw_rec)
+
+        if preserve_local_siblings:
+            self.register_preserved_local_exclusions(
+                preserve_local_siblings, new_excluded_items
+            )
+        else:
+            self._refresh_pending_excluded_cache()
+
+    def remap_pending_exclusions_for_path_root(
+        self,
+        new_excluded_items: set[str],
+        remap_dbx_path: Callable[[str], str | None],
+    ) -> None:
+        """
+        Updates pending exclusion markers after a team/personal path-root migration:
+        - Remaps ``preserve_local=True`` protections alongside ``new_excluded_items``.
+        - For any active exclusion cleanup that could not finish before migration
+          (e.g. ``EACCES``): if still staged in ``.maestral.cache/excluded_cleanup``
+          and still excluded, keeps the staged record under its remapped ``dbx_path``;
+          if it remained in place on disk and stayed excluded, protects it with
+          ``preserve_local=True`` at its remapped path so it is never renamed and
+          uploaded as a selective-sync conflict (and never replayed destructively
+          against the relocated tree).
+        """
+        with self._excluded_lock:
+            old_records = list(self._pending_excluded_deletions)
+            remapped: list[str] = []
+            for _, rec in self._iter_pending_exclusions():
+                rec_dbx = rec.get("dbx_path")
+                if not isinstance(rec_dbx, str) or not rec_dbx:
+                    continue
+                if not rec.get("preserve_local") and not self.is_excluded_by_user(
+                    rec_dbx
+                ):
+                    # Discard uncommitted/rolled-back orphan markers without promoting them.
+                    continue
+                new_dbx = remap_dbx_path(rec_dbx)
+                if not new_dbx or not any(
+                    is_equal_or_child(new_dbx, ex) for ex in new_excluded_items
+                ):
+                    continue
+                staged_name = rec.get("staged_name")
+                if (
+                    isinstance(staged_name, str)
+                    and staged_name
+                    and self.dropbox_path
+                    and exists(
+                        osp.join(
+                            self.file_cache_path, "excluded_cleanup", staged_name
+                        )
+                    )
+                ):
+                    new_rec = dict(rec)
+                    new_rec["dbx_path"] = new_dbx
+                    new_rec["rel_path"] = new_dbx.lstrip("/")
+                    marker = self._format_pending_exclusion(new_rec)
+                else:
+                    # Either already preserve_local=True, or an in-place cleanup
+                    # blocked by EACCES/open-writer before relocation: protect at
+                    # the remapped path so the next upload cycle never uploads it.
+                    marker = self._format_pending_exclusion(
+                        {"dbx_path": new_dbx, "preserve_local": True}
+                    )
+                if marker not in remapped:
+                    remapped.append(marker)
+            self._pending_excluded_deletions.replace(old_records, remapped)
+            self._refresh_pending_excluded_cache()
+
+    @staticmethod
+    def validate_excluded_path(dbx_path: str) -> str:
+        """
+        Validates and normalizes a Dropbox path for selective-sync exclusion.
+
+        Rejects empty paths, root representations (``/``, ``//``), missing leading
+        slashes, and relative traversal segments (``.``, ``..``).
+        """
+        if not isinstance(dbx_path, str) or "\x00" in dbx_path:
+            raise ValueError(f"Invalid excluded Dropbox path: {dbx_path!r}")
+
+        normalized = normalize(dbx_path)
+        if not normalized.startswith("/"):
+            raise ValueError(
+                f"Excluded Dropbox path must start with '/': {dbx_path!r}"
+            )
+
+        raw_segments = normalized.rstrip("/").split("/")[1:]
+        if not raw_segments:
+            raise ValueError("Cannot exclude the root directory.")
+
+        cleaned_segments: list[str] = []
+        for seg in raw_segments:
+            if seg in (".", ".."):
+                raise ValueError(
+                    "Excluded Dropbox path may not contain relative traversal "
+                    f"segments: {dbx_path!r}"
+                )
+            if seg == "":
+                continue
+            cleaned_segments.append(seg)
+
+        if not cleaned_segments:
+            raise ValueError("Cannot exclude the root directory.")
+
+        return "/" + "/".join(cleaned_segments)
 
     @staticmethod
     def clean_excluded_items_list(dbx_paths: Collection[str]) -> set[str]:
         """
-        Removes all duplicates and children of excluded items from the excluded items
-        list. Normalises all paths to lower case.
+        Validates and normalizes excluded paths, removing duplicates and children of
+        already-excluded parent folders.
 
         :param dbx_paths: Dropbox paths to exclude.
         :returns: Cleaned up items.
         """
-        # Remove duplicate entries by creating set, strip trailing '/'.
-        dbx_paths_lower = {normalize(f).rstrip("/") for f in dbx_paths}
+        dbx_paths_lower = {
+            SyncEngine.validate_excluded_path(f) for f in dbx_paths
+        }
 
         # Remove all children of excluded folders.
         for path in dbx_paths_lower.copy():
@@ -870,12 +2317,13 @@ class SyncEngine:
             raise RuntimeError("Cannot reset sync state while syncing.")
 
         with self._database_access():
-            self._index_table.clear()
-            self._history_table.clear()
-            self._sync_errors_table.clear()
-            self._hash_table.clear()
+            with self._db.transaction():
+                self._index_table.clear()
+                self._history_table.clear()
+                self._sync_errors_table.clear()
+                self._hash_table.clear()
 
-        self._state.reset_to_defaults("sync")
+        self._reset_sync_state_preserving_exclusions()
         self.reload_cached_config()
 
         self._logger.debug("Sync state reset")
@@ -937,28 +2385,44 @@ class SyncEngine:
             return errors
 
     def clear_sync_errors_for_path(
-        self, dbx_path_lower: str, recursive: bool = False
+        self,
+        dbx_path_lower: str,
+        recursive: bool = False,
+        direction: SyncDirection | None = None,
     ) -> None:
         """
-        Clear all sync errors for a path after a successful sync event.
+        Clear sync errors for a path after a successful sync event.
 
         :param dbx_path_lower: Normalised Dropbox path to clear.
         :param recursive: Whether to clear sync errors for children of the given path.
+        :param direction: If provided, clear only errors matching this direction.
         """
         with self._database_access():
-            self._sync_errors_table.delete_primary_key(dbx_path_lower)
+            with self._db.transaction():
+                path_query: Query = (
+                    PathTreeQuery(SyncErrorEntry.dbx_path_lower, dbx_path_lower)
+                    if recursive
+                    else MatchQuery(SyncErrorEntry.dbx_path_lower, dbx_path_lower)
+                )
+                if direction is None:
+                    self._sync_errors_table.delete(path_query)
+                else:
+                    dir_query = MatchQuery(SyncErrorEntry.direction, direction)
+                    self._sync_errors_table.delete(AndQuery(path_query, dir_query))
 
-            if recursive:
-                query = PathTreeQuery(SyncErrorEntry.dbx_path_lower, dbx_path_lower)
-                self._sync_errors_table.delete(query)
-
-    def clear_sync_errors_from_event(self, event: SyncEvent) -> None:
+    def clear_sync_errors_from_event(
+        self, event: SyncEvent, direction: SyncDirection | None = None
+    ) -> None:
         """Clears sync errors corresponding to a sync event."""
         recursive = event.is_moved or event.is_deleted or event.is_file
 
-        self.clear_sync_errors_for_path(event.dbx_path_lower, recursive)
+        self.clear_sync_errors_for_path(
+            event.dbx_path_lower, recursive, direction=direction
+        )
         if event.dbx_path_from_lower is not None:
-            self.clear_sync_errors_for_path(event.dbx_path_from_lower, recursive)
+            self.clear_sync_errors_for_path(
+                event.dbx_path_from_lower, recursive, direction=direction
+            )
 
     # ==== Index access and management =================================================
 
@@ -1004,15 +2468,34 @@ class SyncEngine:
 
         return None
 
-    def iter_index(self) -> Iterator[IndexEntry]:
+    def iter_index(self, batch_size: int = 500) -> Iterator[IndexEntry]:
         """
-        Returns an iterator over the local index of synced files and folders.
+        Returns an iterator over the local index of synced files and folders,
+        releasing the database lock between primary-key-paginated batches so status
+        queries remain responsive during large filesystem scans.
 
+        :param batch_size: Number of rows fetched per locked batch.
         :returns: Iterator over index entries.
         """
-        with self._database_access():
-            for entries in self._index_table.select_iter(AllQuery()):
-                yield from entries
+        last_key: bytes | None = None
+        while True:
+            with self._database_access():
+                if last_key is None:
+                    entries = self._index_table.select_sql(
+                        "ORDER BY dbx_path_lower LIMIT ?", batch_size
+                    )
+                else:
+                    entries = self._index_table.select_sql(
+                        "WHERE dbx_path_lower > ? ORDER BY dbx_path_lower LIMIT ?",
+                        last_key,
+                        batch_size,
+                    )
+            if not entries:
+                break
+            yield from entries
+            if len(entries) < batch_size:
+                break
+            last_key = os.fsencode(entries[-1].dbx_path_lower)
 
     def index_count(self) -> int:
         """
@@ -1066,30 +2549,31 @@ class SyncEngine:
         dbx_path_lower = event.dbx_path_lower
 
         with self._database_access():
-            # Remove any entries for deleted or moved items.
+            with self._db.transaction():
+                # Remove any entries for deleted or moved items.
 
-            if event.change_type is ChangeType.Removed:
-                self.remove_node_from_index(dbx_path_lower)
-            elif event.change_type is ChangeType.Moved:
-                assert event.dbx_path_from_lower is not None
-                self.remove_node_from_index(event.dbx_path_from_lower)
+                if event.change_type is ChangeType.Removed:
+                    self.remove_node_from_index(dbx_path_lower)
+                elif event.change_type is ChangeType.Moved:
+                    assert event.dbx_path_from_lower is not None
+                    self.remove_node_from_index(event.dbx_path_from_lower)
 
-            # Add or update entries for created or modified items.
+                # Add or update entries for created or modified items.
 
-            if event.change_type is not ChangeType.Removed:
-                # Create or update entry.
-                entry = IndexEntry(
-                    dbx_path_cased=event.dbx_path,
-                    dbx_path_lower=dbx_path_lower,
-                    dbx_id=event.dbx_id,
-                    item_type=event.item_type,
-                    last_sync=self._get_ctime(event.local_path),
-                    rev=event.rev,
-                    content_hash=event.content_hash,
-                    symlink_target=event.symlink_target,
-                )
+                if event.change_type is not ChangeType.Removed:
+                    # Create or update entry.
+                    entry = IndexEntry(
+                        dbx_path_cased=event.dbx_path,
+                        dbx_path_lower=dbx_path_lower,
+                        dbx_id=event.dbx_id,
+                        item_type=event.item_type,
+                        last_sync=self._get_ctime(event.local_path),
+                        rev=event.rev,
+                        content_hash=event.content_hash,
+                        symlink_target=event.symlink_target,
+                    )
 
-                self._index_table.update(entry)
+                    self._index_table.update(entry)
 
     def update_index_from_dbx_metadata(self, md: Metadata) -> None:
         """
@@ -1119,19 +2603,71 @@ class SyncEngine:
             # Construct correct display path from ancestors.
             dbx_path_cased = self.correct_case(md.path_display)
 
+            # Establish a verified per-file last_sync timestamp whenever the local
+            # file currently matches the uploaded/indexed content or symlink target.
+            last_sync: float | None = None
+            verified_hash_stat: tuple[str, os.stat_result] | None = None
+            if isinstance(md, FileMetadata) and self.dropbox_path:
+                local_path = self.to_local_path_from_cased(dbx_path_cased)
+                try:
+                    st = os.lstat(local_path)
+                except OSError:
+                    st = None
+                if st is not None and not S_ISDIR(st.st_mode):
+                    if S_ISLNK(st.st_mode):
+                        if get_symlink_target(local_path) == symlink_target:
+                            last_sync = st.st_ctime
+                    elif symlink_target is None and hash_str is not None:
+                        try:
+                            live_hash, hashed_stat = content_hash_with_stat(local_path)
+                        except OSError:
+                            live_hash, hashed_stat = None, None
+                        if (
+                            live_hash == hash_str
+                            and hashed_stat is not None
+                            and (
+                                hashed_stat.st_dev,
+                                hashed_stat.st_ino,
+                                hashed_stat.st_size,
+                                hashed_stat.st_mtime_ns,
+                                hashed_stat.st_ctime_ns,
+                            )
+                            == (
+                                st.st_dev,
+                                st.st_ino,
+                                st.st_size,
+                                st.st_mtime_ns,
+                                st.st_ctime_ns,
+                            )
+                        ):
+                            last_sync = hashed_stat.st_ctime
+                            verified_hash_stat = (local_path, hashed_stat)
+
             # Update existing entry or create new entry.
             entry = IndexEntry(
                 dbx_path_cased=dbx_path_cased,
                 dbx_path_lower=md.path_lower,
                 dbx_id=md_id,
                 item_type=item_type,
-                last_sync=None,
+                last_sync=last_sync,
                 rev=rev,
                 content_hash=hash_str,
                 symlink_target=symlink_target,
             )
 
             self._index_table.update(entry)
+            if verified_hash_stat is not None and hash_str is not None:
+                v_path, v_stat = verified_hash_stat
+                self._save_local_hash(
+                    v_stat.st_ino,
+                    v_path,
+                    hash_str,
+                    v_stat.st_mtime,
+                    device=v_stat.st_dev,
+                    size=v_stat.st_size,
+                    mtime_ns=v_stat.st_mtime_ns,
+                    ctime_ns=v_stat.st_ctime_ns,
+                )
 
     def remove_node_from_index(self, dbx_path_lower: str) -> None:
         """
@@ -1145,11 +2681,14 @@ class SyncEngine:
 
     # ==== Content hashing =============================================================
 
-    def get_local_hash(self, local_path: str | bytes) -> str | None:
+    def get_local_hash(
+        self, local_path: str | bytes, *, ignore_cache: bool = False
+    ) -> str | None:
         """
         Computes content hash of a local file.
 
         :param local_path: Absolute path on local drive.
+        :param ignore_cache: Bypass ``hash_cache`` and re-hash file bytes directly.
         :returns: Content hash to compare with Dropbox's content hash, or 'folder' if
             the path points to a directory. ``None`` if there is nothing at the path.
         """
@@ -1174,19 +2713,37 @@ class SyncEngine:
         if not is_supported_item_mode(stat.st_mode):
             return None
 
-        mtime: float | None = stat.st_mtime
+        if not ignore_cache:
+            with self._database_access():
+                # Check cache for an up-to-date content hash matching full file identity
+                # (inode, device, size, nanosecond mtime and ctime) and return if valid.
+                cache_entry = self._hash_table.get(stat.st_ino)
 
-        with self._database_access():
-            # Check cache for an up-to-date content hash and return if it exists.
-            cache_entry = self._hash_table.get(stat.st_ino)
-
-            if cache_entry and cache_entry.mtime == mtime:
-                return cache_entry.hash_str
+                if (
+                    cache_entry
+                    and cache_entry.device == stat.st_dev
+                    and cache_entry.size == stat.st_size
+                    and cache_entry.mtime_ns == stat.st_mtime_ns
+                    and cache_entry.ctime_ns == stat.st_ctime_ns
+                ):
+                    return cache_entry.hash_str
 
         with convert_api_errors(local_path=local_path):
-            hash_str, mtime = content_hash(local_path)
+            hash_str, hashed_stat = content_hash_with_stat(local_path)
 
-        self._save_local_hash(stat.st_ino, local_path, hash_str, mtime)
+        if hashed_stat is not None:
+            self._save_local_hash(
+                hashed_stat.st_ino,
+                local_path,
+                hash_str,
+                hashed_stat.st_mtime,
+                device=hashed_stat.st_dev,
+                size=hashed_stat.st_size,
+                mtime_ns=hashed_stat.st_mtime_ns,
+                ctime_ns=hashed_stat.st_ctime_ns,
+            )
+        else:
+            self._save_local_hash(stat.st_ino, local_path, None, None)
 
         return hash_str
 
@@ -1196,6 +2753,11 @@ class SyncEngine:
         local_path: str,
         hash_str: str | None,
         mtime: float | None,
+        *,
+        device: int | None = None,
+        size: int | None = None,
+        mtime_ns: int | None = None,
+        ctime_ns: int | None = None,
     ) -> None:
         """
         Save the content hash for a file in our cache.
@@ -1205,6 +2767,10 @@ class SyncEngine:
         :param hash_str: Hash string to save. If None, the existing cache entry will be
             deleted.
         :param mtime: Mtime of the file when the hash was computed.
+        :param device: Device ID (``st_dev``) of the file.
+        :param size: Byte size (``st_size``) of the file.
+        :param mtime_ns: Nanosecond mtime (``st_mtime_ns``) of the file.
+        :param ctime_ns: Nanosecond ctime (``st_ctime_ns``) of the file.
         """
         with self._database_access():
             if hash_str:
@@ -1213,6 +2779,10 @@ class SyncEngine:
                     local_path=local_path,
                     hash_str=hash_str,
                     mtime=mtime,
+                    device=device,
+                    size=size,
+                    mtime_ns=mtime_ns,
+                    ctime_ns=ctime_ns,
                 )
                 self._hash_table.update(cache_entry)
 
@@ -1238,12 +2808,21 @@ class SyncEngine:
 
         :returns: PathSpec instance with ignore patterns.
         """
-        try:
-            with open(self.mignore_path) as f:
-                spec = f.read()
-        except OSError as err:
-            self._logger.debug("Could not load mignore rules: %s", err.strerror)
-            spec = ""
+        spec = ""
+        if self._mignore_path:
+            try:
+                with open(
+                    self.mignore_path, encoding="utf-8", opener=opener_no_symlink
+                ) as f:
+                    fd_st = os.fstat(f.fileno())
+                    if S_ISREG(fd_st.st_mode):
+                        spec = f.read()
+                    else:
+                        self._logger.debug(
+                            "Skipping non-regular mignore file: %s", self.mignore_path
+                        )
+            except OSError as err:
+                self._logger.debug("Could not load mignore rules: %s", err.strerror)
 
         self._mignore_rules = PathSpec.from_lines("gitignore", spec.splitlines())
 
@@ -1259,7 +2838,8 @@ class SyncEngine:
                 if self._is_mignore_path(
                     entry.dbx_path, is_dir=isdir(entry.local_path)
                 ):
-                    self._sync_errors_table.delete_primary_key(entry.dbx_path_lower)
+                    self._sync_errors_table.delete_primary_key(entry.error_key)
+                    self._pending_uploads.discard(entry.dbx_path_lower)
 
     # ==== Helper functions ============================================================
 
@@ -1267,8 +2847,10 @@ class SyncEngine:
         """
         Checks if the Dropbox folder still exists where we expect it to be.
 
-        :raises NoDropboxDirError: When local Dropbox directory does not exist.
+        :raises NoDropboxDirError: When local Dropbox directory does not exist
+            or an interrupted Dropbox relocation remains unresolved.
         """
+        self.ensure_relocation_reconciled()
         exception = NoDropboxDirError(
             "Dropbox folder missing",
             "Please move the Dropbox folder back to its original location "
@@ -1295,27 +2877,80 @@ class SyncEngine:
                 )
                 raise NoDropboxDirError(title, msg)
 
+    def _makedirs_inside_dropbox(
+        self, target_dir: str, *, root_path: str | None = None
+    ) -> None:
+        """
+        Creates ``target_dir`` relative to an already-existing ``root_path``
+        (default :attr:`dropbox_path`) using a directory-FD anchored walk so a
+        vanished or renamed Dropbox root is NEVER recreated as an empty directory.
+        """
+        base = osp.normpath(root_path if root_path is not None else self.dropbox_path)
+        if not base:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), target_dir
+            )
+        norm_target = osp.normpath(target_dir)
+        if norm_target == base:
+            if not isdir(base):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), base)
+            return
+        if not is_equal_or_child(norm_target, base, self.is_fs_case_sensitive):
+            raise ValueError(
+                f"Target directory {norm_target!r} escapes root {base!r}"
+            )
+        rel = osp.relpath(norm_target, base)
+        if rel in ("", ".") or rel.startswith(".."):
+            return
+        parts = [p for p in rel.split(osp.sep) if p and p != "."]
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+        cur_fd = os.open(base, dir_flags)
+        try:
+            for seg in parts:
+                try:
+                    os.mkdir(seg, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(seg, step_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+        finally:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
     def ensure_cache_dir_present(self) -> None:
         """
-        Checks for or creates a directory at :attr:`file_cache_path`.
+        Checks for or creates a directory at :attr:`file_cache_path` without ever
+        recreating a missing Dropbox root directory.
 
+        :raises NoDropboxDirError: When the local Dropbox directory does not exist.
         :raises CacheDirError: When local cache directory cannot be created.
         """
+        self.ensure_dropbox_folder_present()
+
         retries = 0
         max_retries = 10
 
         while not isdir(self.file_cache_path):
             try:
-                # This will raise FileExistsError if file_cache_path
-                # exists but is a file instead of a directory.
-                os.makedirs(self.file_cache_path, exist_ok=True)
+                # Create only the cache leaf so a vanished Dropbox root is never
+                # recreated as an empty directory while retaining the sync index.
+                os.mkdir(self.file_cache_path)
                 return
             except FileExistsError:
-                # Remove the file that's in our way, retry creation.
+                if isdir(self.file_cache_path):
+                    return
+                # Remove the non-directory file that's in our way, retry creation.
                 self.clean_cache_dir()
-            except NotADirectoryError:
-                # Ensure that parent directories exist as expected.
+            except (FileNotFoundError, NotADirectoryError):
                 self.ensure_dropbox_folder_present()
+                raise CacheDirError(
+                    "Cannot create cache directory",
+                    f"Parent directory for {self._file_cache_path} is not available.",
+                )
             except OSError as err:
                 raise CacheDirError(
                     f"Cannot create cache directory: {err.strerror}",
@@ -1338,9 +2973,28 @@ class SyncEngine:
 
         :param raise_error: Whether errors should be raised or only logged.
         """
-        with self.sync_lock:
+        if not self._dropbox_path or not self._file_cache_path:
+            return
+        with self._cache_lock:
             try:
-                delete(self._file_cache_path, raise_error=True)
+                if isdir(self._file_cache_path):
+                    keep_dir = False
+                    with os.scandir(self._file_cache_path) as it:
+                        for entry in it:
+                            if entry.name == "excluded_cleanup":
+                                if self._pending_excluded_deletions:
+                                    keep_dir = True
+                                    continue
+                                try:
+                                    os.rmdir(entry.path)
+                                except OSError:
+                                    keep_dir = True
+                                continue
+                            delete(entry.path, raise_error=True)
+                    if not keep_dir:
+                        delete(self._file_cache_path, raise_error=True)
+                else:
+                    delete(self._file_cache_path, raise_error=True)
             except (FileNotFoundError, IsADirectoryError):
                 pass
             except OSError as err:
@@ -1609,20 +3263,77 @@ class SyncEngine:
                 f"{thread_name}: {cpu_usage}% CPU usage - end throttling"
             )
 
-    def cancel_sync(self) -> None:
-        """
-        Raises a :exc:`maestral.exceptions.CancelledError` in all sync threads and waits
-        for them to shut down.
-        """
-        self._cancel_requested.set()
+    @contextmanager
+    def bind_cancel_event(self, cancel_event: Event) -> Iterator[None]:
+        """Binds a generation-scoped cancellation event to the current worker thread."""
+        prev = getattr(self._thread_cancel, "event", None)
+        self._thread_cancel.event = cancel_event
+        try:
+            yield
+        finally:
+            if prev is None:
+                try:
+                    del self._thread_cancel.event
+                except AttributeError:
+                    pass
+            else:
+                self._thread_cancel.event = prev
 
-        # Wait until we can acquire the sync lock => we are idle.
-        self.sync_lock.acquire()
-        self.sync_lock.release()
+    def _bind_current_cancel(self, func: Callable[P, T]) -> Callable[P, T]:
+        """Wraps a callable so thread-pool workers inherit this thread's cancel event."""
+        bound: Event | None = getattr(self._thread_cancel, "event", None)
+        if bound is None:
+            return func
 
+        def _wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
+            with self.bind_cancel_event(bound):
+                return func(*args, **kwargs)
+
+        return _wrapped
+
+    def _active_cancel_event(self) -> Event:
+        bound: Event | None = getattr(self._thread_cancel, "event", None)
+        return bound if bound is not None else self._cancel_requested
+
+    def _is_cancelled(self) -> bool:
+        bound: Event | None = getattr(self._thread_cancel, "event", None)
+        return self._cancel_requested.is_set() or (
+            bound is not None and bound.is_set()
+        )
+
+    def clear_cancel(self) -> None:
+        """Clears the global fallback cancellation signal."""
         self._cancel_requested.clear()
 
-        self._logger.info("Sync aborted")
+    def cancel_sync(
+        self, timeout: float = 10.0, *, cancel_event: Event | None = None
+    ) -> None:
+        """
+        Raises a :exc:`maestral.exceptions.CancelledError` in active sync threads and
+        waits up to ``timeout`` seconds for them to become idle.
+
+        When ``cancel_event`` is provided (per-generation shutdown), that event is set
+        permanently and never cleared, so any timed-out worker remains cancelled even
+        after a newer generation starts.
+        """
+        if cancel_event is not None:
+            cancel_event.set()
+        else:
+            self._cancel_requested.set()
+
+        with self.fs_events.has_events:
+            self.fs_events.has_events.notify_all()
+
+        acquired = self.sync_lock.acquire(timeout=timeout)
+        if acquired:
+            self.sync_lock.release()
+            if cancel_event is None:
+                self._cancel_requested.clear()
+            self._logger.info("Sync aborted")
+        else:
+            self._logger.warning(
+                "Timed out waiting %.1fs for active sync cycle to abort", timeout
+            )
 
     def busy(self) -> bool:
         """
@@ -1726,18 +3437,36 @@ class SyncEngine:
                 "Please check that you have sufficient permissions and "
                 "restart Maestral to continue syncing."
             )
-            new_exc = DatabaseError(title, msg).with_traceback(exc.__traceback__)
+            new_exc = DatabaseError(
+                title,
+                msg,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+            )
+            new_exc.__cause__ = exc
+            new_exc = new_exc.with_traceback(exc.__traceback__)
         except sqlite3.IntegrityError as exc:
             title = "Database integrity error"
             msg = "Please restart Maestral to continue syncing."
-            new_exc = DatabaseError(title, msg).with_traceback(exc.__traceback__)
+            new_exc = DatabaseError(
+                title,
+                msg,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+            )
+            new_exc.__cause__ = exc
+            new_exc = new_exc.with_traceback(exc.__traceback__)
         except sqlite3.DatabaseError as exc:
             title = "Database transaction error"
             msg = (
                 "Please restart Maestral to continue syncing. "
                 "Rebuild the index if this issue persists."
             )
-            new_exc = DatabaseError(title, msg).with_traceback(exc.__traceback__)
+            new_exc = DatabaseError(
+                title,
+                msg,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+            )
+            new_exc.__cause__ = exc
+            new_exc = new_exc.with_traceback(exc.__traceback__)
 
         if new_exc:
             if raise_error:
@@ -1762,7 +3491,7 @@ class SyncEngine:
         """Convert local file system events to sync events. This is done in a thread
         pool to parallelize content hashing."""
         res = do_parallel(
-            self._sync_event_from_fs_event,
+            self._bind_current_cancel(self._sync_event_from_fs_event),
             fs_events,
             thread_name_prefix="maestral-local-indexer",
         )
@@ -1776,20 +3505,24 @@ class SyncEngine:
         Call this method when resuming sync.
         """
         with self.sync_lock:
-            # Delete upload sync errors before starting indexing. This prevents errors
-            # from now deleted or ignored (.mignore) items from lingering on. All other
-            # sync errors will be retried automatically by comparing local items against
-            # our index.
-            self._logger.debug("Pruning sync errors")
+            # Finish or hold back any interrupted selective-sync exclusion cleanups
+            # before scanning so surviving items are never renamed or re-uploaded.
+            self.resume_pending_excluded_deletions()
 
-            with self._database_access():
-                query = MatchQuery(SyncErrorEntry.direction, SyncDirection.Up)
-                self._sync_errors_table.delete(query)
+            # Preserve existing upload errors and durable pending retries across restart
+            # so failed/interrupted edits older than `local_cursor` are explicitly retried.
+            prior_upload_errors = self.upload_errors
+            prior_pending_uploads = set(self._pending_uploads)
+            failed_upload_paths_lower = {
+                err.dbx_path_lower for err in prior_upload_errors
+            } | prior_pending_uploads
 
             self._logger.info("Indexing local changes...")
 
             try:
-                events, local_cursor = self._get_local_changes_while_inactive()
+                events, local_cursor = self._get_local_changes_while_inactive(
+                    retry_paths_lower=failed_upload_paths_lower
+                )
             except OSError as err:
                 if err.filename == self.dropbox_path:
                     self.ensure_dropbox_folder_present()
@@ -1807,6 +3540,59 @@ class SyncEngine:
             else:
                 self._logger.debug("No local changes while inactive")
 
+            # Prune only stale upload errors whose local items no longer exist (and are
+            # not indexed) or are now excluded / mignored.
+            for upload_err in prior_upload_errors:
+                local_path = upload_err.local_path
+                still_exists = bool(local_path and exists(local_path))
+                is_dir_local = bool(local_path and isdir(local_path))
+                is_ignored_now = (
+                    self.is_excluded_by_user(upload_err.dbx_path_lower)
+                    or (bool(local_path) and self.is_excluded(local_path))
+                    or self._is_mignore_path(upload_err.dbx_path, is_dir=is_dir_local)
+                )
+                if is_ignored_now or (
+                    not still_exists
+                    and self.get_index_entry(upload_err.dbx_path_lower) is None
+                ):
+                    self.clear_sync_errors_for_path(
+                        upload_err.dbx_path_lower, direction=SyncDirection.Up
+                    )
+
+            for pending_lower in prior_pending_uploads:
+                if pending_lower not in self._pending_uploads:
+                    continue
+                pending_local = ""
+                pending_dbx = pending_lower
+                index_entry = self.get_index_entry(pending_lower)
+                if index_entry is not None:
+                    pending_dbx = index_entry.dbx_path_cased
+                    pending_local = self.to_local_path_from_cased(
+                        index_entry.dbx_path_cased
+                    )
+                if not pending_local or not exists(pending_local):
+                    try:
+                        pending_local = to_existing_unnormalized_path(
+                            pending_lower,
+                            root=self.dropbox_path,
+                        )
+                        pending_dbx = self.to_dbx_path(pending_local)
+                    except (FileNotFoundError, NotADirectoryError, ValueError):
+                        if not pending_local:
+                            try:
+                                pending_local = self.to_local_path(pending_lower)
+                            except Exception:
+                                pending_local = ""
+                still_exists = bool(pending_local and exists(pending_local))
+                is_dir_local = bool(pending_local and isdir(pending_local))
+                is_ignored_now = (
+                    self.is_excluded_by_user(pending_lower)
+                    or (bool(pending_local) and self.is_excluded(pending_local))
+                    or self._is_mignore_path(pending_dbx, is_dir=is_dir_local)
+                )
+                if is_ignored_now or not still_exists:
+                    self._pending_uploads.discard(pending_lower)
+
             del sync_events
             gc.collect()
 
@@ -1814,7 +3600,75 @@ class SyncEngine:
 
             self._clear_caches()
 
-    def _get_local_changes_while_inactive(self) -> tuple[list[FileSystemEvent], float]:
+    def _has_untracked_file_replacement(
+        self,
+        local_path: str,
+        stat: os.stat_result,
+        index_entry: IndexEntry,
+        hash_map: dict[
+            int, tuple[int | None, int | None, int | None, int | None, str | None]
+        ]
+        | None = None,
+    ) -> bool:
+        """
+        Detects files replaced in place (e.g. ``mv old new`` while offline) or
+        edited in place with restored ``mtime``.
+
+        - When ``hash_cache`` has a warm entry for ``stat.st_ino``, checks it in
+          O(1) memory (using the bulk-loaded ``hash_map``) without per-file SQLite
+          queries: detects both mismatched cached hashes and ``ctime_ns`` advances
+          even under clock skew.
+        - On a cold ``hash_cache`` (e.g. right after upgrading from ``v2.2.1``),
+          skips untouched files whose ``st_ctime <= ctime_ref`` so upgrades never
+          trigger a full-disk re-hash.
+        """
+        if S_ISLNK(stat.st_mode):
+            return get_symlink_target(local_path) != index_entry.symlink_target
+        if index_entry.symlink_target is not None:
+            return True
+
+        cached_tuple: (
+            tuple[int | None, int | None, int | None, int | None, str | None] | None
+        ) = None
+        if hash_map is not None:
+            cached_tuple = hash_map.get(stat.st_ino)
+        else:
+            with self._database_access():
+                cached_row = self._hash_table.get(stat.st_ino)
+            if cached_row is not None:
+                cached_tuple = (
+                    cached_row.device,
+                    cached_row.size,
+                    cached_row.mtime_ns,
+                    cached_row.ctime_ns,
+                    cached_row.hash_str,
+                )
+
+        if cached_tuple is not None:
+            c_dev, c_size, c_mtime_ns, c_ctime_ns, c_hash = cached_tuple
+            if c_hash is not None and c_ctime_ns is not None:
+                if (c_dev, c_size, c_mtime_ns, c_ctime_ns) == (
+                    stat.st_dev,
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                ):
+                    return c_hash != index_entry.content_hash
+                local_hash = self.get_local_hash(local_path)
+                return local_hash is not None and local_hash != index_entry.content_hash
+
+        ctime_ref = (
+            index_entry.last_sync if index_entry.last_sync else self.local_cursor
+        )
+        if stat.st_ctime <= ctime_ref:
+            return False
+
+        local_hash = self.get_local_hash(local_path)
+        return local_hash is not None and local_hash != index_entry.content_hash
+
+    def _get_local_changes_while_inactive(
+        self, retry_paths_lower: Collection[str] = ()
+    ) -> tuple[list[FileSystemEvent], float]:
         """
         Retrieves all local changes since the last sync by performing a full scan of the
         local folder. Changes are detected by comparing the new directory snapshot to
@@ -1822,21 +3676,43 @@ class SyncEngine:
 
         Added items: Are present in the snapshot but not in our index.
         Deleted items: Are present in our index but not in the snapshot.
-        Modified items: Are present in both but have a mtime newer than the last sync.
+        Modified items: Are present in both and either have a mtime newer than the last
+        sync, had a previously recorded upload failure in ``retry_paths_lower``, or
+        show changed ctime/identity with a content hash differing from our index.
 
-        Note that the client sets mtimes for files explicitly but never to a value in
-        the future. mtime > last_sync therefore indicates a recent content change. We do
-        not use the ctime here to avoid resyncing the entire folder after it has been
-        moved (moving between partitions and on some file systems can change the ctime).
-
+        :param retry_paths_lower: Normalized Dropbox paths with persisted upload errors
+            that must be retried regardless of mtime vs ``local_cursor``.
         :returns: Tuple containing local file system events and a cursor / timestamp
             for the changes.
         """
+        self.ensure_relocation_reconciled()
         changes: list[FileSystemEvent] = []
         snapshot_time = time.time()
+        retry_set = set(retry_paths_lower)
+        observed_unicode_norm: set[str] = set()
+        self._refresh_pending_excluded_cache()
+        with self._database_access():
+            hash_map: dict[
+                int, tuple[int | None, int | None, int | None, int | None, str | None]
+            ] = {
+                int(row[0]): (
+                    int(row[1]) if row[1] is not None else None,
+                    int(row[2]) if row[2] is not None else None,
+                    int(row[3]) if row[3] is not None else None,
+                    int(row[4]) if row[4] is not None else None,
+                    row[5],
+                )
+                for row in self._db.execute(
+                    "SELECT inode, device, size, mtime_ns, ctime_ns, hash_str "
+                    "FROM hash_cache"
+                )
+            }
 
         # Get modified or added items.
         for local_path, stat in walk(self.dropbox_path, self._scandir_with_ignore):
+            if self.is_pending_excluded_deletion(self.to_dbx_path_lower(local_path)):
+                continue
+            observed_unicode_norm.add(normalize_unicode(local_path))
             is_dir = S_ISDIR(stat.st_mode)
             index_entry = self.get_index_entry_for_local_path(local_path)
 
@@ -1852,9 +3728,25 @@ class SyncEngine:
             # Check if item was created or modified since the last sync,
             # but before we started the FileEventHandler (~snapshot_time).
             mtime_check = snapshot_time > stat.st_mtime > last_sync
+            has_pending_retry = (
+                bool(retry_set) and self.to_dbx_path_lower(local_path) in retry_set
+            )
+            replaced_content = (
+                not is_new
+                and not is_dir
+                and not mtime_check
+                and not has_pending_retry
+                and index_entry is not None
+                and not index_entry.is_directory
+                and self._has_untracked_file_replacement(
+                    local_path, stat, index_entry, hash_map=hash_map
+                )
+            )
 
-            # Always upload untracked items, check mtime of tracked items.
-            is_modified = mtime_check and not is_new
+            # Always upload untracked items, persisted failed uploads, and replaced files.
+            is_modified = (
+                mtime_check or has_pending_retry or replaced_content
+            ) and not is_new
 
             event: FileSystemEvent
             event0: FileSystemEvent
@@ -1887,8 +3779,12 @@ class SyncEngine:
         for entry in self.iter_index():
             local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
             is_mignore = self._is_mignore_path(entry.dbx_path_cased, entry.is_directory)
+            exists_or_unicode_equiv = (
+                self._exists_with_given_casing(local_path_indexed)
+                or normalize_unicode(local_path_indexed) in observed_unicode_norm
+            )
 
-            if is_mignore or not self._exists_with_given_casing(local_path_indexed):
+            if is_mignore or not exists_or_unicode_equiv:
                 if entry.is_directory:
                     event = DirDeletedEvent(local_path_indexed)
                 else:
@@ -1948,6 +3844,8 @@ class SyncEngine:
         was interrupted, call :meth:`upload_local_changes_while_inactive` instead.
         """
         with self.sync_lock:
+            if self._pending_excluded_deletions:
+                self.resume_pending_excluded_deletions()
             changes, cursor = self.list_local_changes()
             self.apply_local_changes(changes)
 
@@ -1961,32 +3859,56 @@ class SyncEngine:
             self._clear_caches()
             gc.collect()
 
-            if self._cancel_requested.is_set():
+            if self._is_cancelled():
                 raise CancelledError("Sync cancelled")
 
-    def list_local_changes(self, delay: float = 1) -> tuple[list[SyncEvent], float]:
+    def list_local_changes(
+        self, delay: float = 1, max_batch_size: int = 1000
+    ) -> tuple[list[SyncEvent], float]:
         """
-        Returns a list of local changes with at most one entry per path.
+        Returns a bounded batch of local changes with at most one entry per path.
 
         :param delay: Delay in sec to wait for subsequent changes before returning.
+        :param max_batch_size: Maximum raw events collected in a single batch so
+            continuous file churn cannot starve uploads or stall shutdown.
         :returns: (list of sync times events, time_stamp)
         """
-        events = []
+        events: list[FileSystemEvent] = []
+        prev_cursor = self.local_cursor
         local_cursor = time.time()
+        poll_slice = min(0.2, max(0.01, delay))
+        deadline = time.monotonic() + delay
+        hit_batch_cap = False
 
-        # Keep collecting events until idle for `delay`.
-        while True:
+        # Keep collecting events until idle for `delay`, cancelled, or batch capped.
+        while len(events) < max_batch_size:
+            if self._is_cancelled():
+                raise CancelledError("Sync cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                event = self.fs_events.local_file_event_queue.get(timeout=delay)
+                event = self.fs_events.local_file_event_queue.get(
+                    timeout=min(poll_slice, remaining)
+                )
                 events.append(event)
                 local_cursor = time.time()
+                deadline = time.monotonic() + delay
             except Empty:
-                break
+                continue
+        else:
+            hit_batch_cap = True
 
         self._logger.debug("Retrieved local file events:\n%s", pf_repr(events))
 
         events = self._clean_local_events(events)
         sync_events = self._sync_events_from_fs_events(events)
+
+        # Do not advance the durable local_cursor if events remain queued past the
+        # batch cap OR if consolidation enqueued a rescan; pausing before the queue
+        # drains must still detect those older modifications on the next startup scan.
+        if hit_batch_cap or not self.fs_events.local_file_event_queue.empty():
+            local_cursor = prev_cursor
 
         # Free memory early to prevent fragmentation.
         del events
@@ -2003,6 +3925,7 @@ class SyncEngine:
 
         :param sync_events: List of local file system events.
         """
+        self.ensure_relocation_reconciled()
         results: list[SyncEvent] = []
 
         if len(sync_events) == 0:
@@ -2055,8 +3978,10 @@ class SyncEngine:
         if deleted:
             self._logger.info("Uploading deletions...")
 
+        bound_create_remote = self._bind_current_cancel(self._create_remote_entry)
+
         res = do_parallel(
-            self._create_remote_entry,
+            bound_create_remote,
             deleted,
             on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
             thread_name_prefix="maestral-upload-pool",
@@ -2074,7 +3999,7 @@ class SyncEngine:
         # Apply other events in parallel, processing each hierarchy level successively.
         for level in sorted(other):
             res = do_parallel(
-                self._create_remote_entry,
+                bound_create_remote,
                 other[level],
                 on_progress=lambda x, y: self._logger.info(f"Syncing ↑ {x}/{y}"),
                 thread_name_prefix="maestral-upload-pool",
@@ -2116,6 +4041,65 @@ class SyncEngine:
         # mapping of source deletion event -> destination creation event
         moved_from_to: dict[FileSystemEvent, FileSystemEvent] = {}
         moved_events_to_recombine: list[FileSystemEvent] = []
+
+        # Consolidate Unicode-only renames whenever multiple events (including
+        # Unicode-only move chains such as NFC -> NFD -> NFC) touch the same
+        # normalized path in the same batch so splitting moves never emits spurious
+        # remote deletions or rescans.
+        unicode_move_targets: dict[str, str | bytes] = {}
+        norm_event_counts: defaultdict[str, int] = defaultdict(int)
+        for event in events:
+            src_norm = normalize_unicode(os.fsdecode(event.src_path))
+            norm_event_counts[src_norm] += 1
+            if is_moved(event):
+                dest_norm = normalize_unicode(os.fsdecode(event.dest_path))
+                if equal_but_for_unicode_norm(
+                    os.fsdecode(event.src_path), os.fsdecode(event.dest_path)
+                ):
+                    unicode_move_targets[src_norm] = event.dest_path
+                else:
+                    norm_event_counts[dest_norm] += 1
+
+        if unicode_move_targets:
+            collapsed_norms = {
+                norm for norm in unicode_move_targets if norm_event_counts[norm] > 1
+            }
+            if collapsed_norms:
+                rewritten_events: list[FileSystemEvent] = []
+                for event in events:
+                    src_norm = normalize_unicode(os.fsdecode(event.src_path))
+                    if is_moved(event) and equal_but_for_unicode_norm(
+                        os.fsdecode(event.src_path), os.fsdecode(event.dest_path)
+                    ):
+                        if src_norm in collapsed_norms:
+                            continue
+                        rewritten_events.append(event)
+                    elif is_moved(event):
+                        dest_norm = normalize_unicode(os.fsdecode(event.dest_path))
+                        new_src = (
+                            unicode_move_targets[src_norm]
+                            if src_norm in collapsed_norms
+                            else event.src_path
+                        )
+                        new_dest = (
+                            unicode_move_targets[dest_norm]
+                            if dest_norm in collapsed_norms
+                            else event.dest_path
+                        )
+                        if new_src != event.src_path or new_dest != event.dest_path:
+                            ev_cls = DirMovedEvent if event.is_directory else FileMovedEvent
+                            rewritten_events.append(ev_cls(new_src, new_dest))
+                        else:
+                            rewritten_events.append(event)
+                    elif src_norm in collapsed_norms:
+                        target_path = unicode_move_targets[src_norm]
+                        if target_path != event.src_path:
+                            rewritten_events.append(type(event)(target_path))
+                        else:
+                            rewritten_events.append(event)
+                    else:
+                        rewritten_events.append(event)
+                events = rewritten_events
 
         for event in events:
             if is_moved(event):
@@ -2336,7 +4320,9 @@ class SyncEngine:
             # Check if we have a case conflict or a unicode conflict.
             if normalize_case(event.local_path) == normalize_case(conflict_path):
                 suffix = "case conflict"
-            elif normalize_unicode(event.local_path) == normalize_case(conflict_path):
+            elif normalize_unicode(event.local_path) == normalize_unicode(
+                conflict_path
+            ):
                 suffix = "unicode conflict"
             else:
                 suffix = "normalization conflict"
@@ -2349,7 +4335,10 @@ class SyncEngine:
             event_cls = DirMovedEvent if isdir(event.local_path) else FileMovedEvent
             with self.fs_events.ignore(event_cls(event.local_path, local_path_cc)):
                 with convert_api_errors():
-                    move(event.local_path, local_path_cc, raise_error=True)
+                    with self._preserve_exclusions_across_move(
+                        event.local_path, local_path_cc
+                    ):
+                        move(event.local_path, local_path_cc, raise_error=True)
 
                 self.rescan(local_path_cc)
 
@@ -2375,6 +4364,10 @@ class SyncEngine:
             return False
 
         if self.is_excluded_by_user(event.dbx_path_lower):
+            if self.is_pending_excluded_deletion(event.dbx_path_lower):
+                # Surviving tree from an incomplete exclusion cleanup must never be
+                # renamed to a selective-sync conflict copy or re-uploaded.
+                return True
             local_path_cc = generate_cc_name(
                 event.local_path,
                 suffix="selective sync conflict",
@@ -2383,7 +4376,10 @@ class SyncEngine:
             event_cls = DirMovedEvent if isdir(event.local_path) else FileMovedEvent
             with self.fs_events.ignore(event_cls(event.local_path, local_path_cc)):
                 with convert_api_errors():
-                    move(event.local_path, local_path_cc, raise_error=True)
+                    with self._preserve_exclusions_across_move(
+                        event.local_path, local_path_cc
+                    ):
+                        move(event.local_path, local_path_cc, raise_error=True)
 
                 self.rescan(local_path_cc)
 
@@ -2408,12 +4404,18 @@ class SyncEngine:
         :param event: SyncEvent for local file event.
         :returns: SyncEvent with updated status.
         """
-        if self._cancel_requested.is_set():
+        if self._is_cancelled():
             raise CancelledError("Sync cancelled")
+
+        if self.is_pending_excluded_deletion(event.dbx_path_lower):
+            event.status = SyncStatus.Skipped
+            self.activity.discard(event)
+            return event
 
         self._slow_down()
 
         event.status = SyncStatus.Syncing
+        self._thread_cancel.upload_deferred = False
 
         try:
             if event.is_file and (event.is_added or event.is_changed):
@@ -2433,7 +4435,26 @@ class SyncEngine:
             self._handle_sync_error(err, direction=SyncDirection.Up)
             event.status = SyncStatus.Failed
         else:
-            self.clear_sync_errors_from_event(event)
+            upload_deferred = bool(
+                getattr(self._thread_cancel, "upload_deferred", False)
+            )
+            if event.is_moved and event.status in (SyncStatus.Done, SyncStatus.Conflict):
+                # Remapping and rescanning of unresolved upload retries already ran
+                # in _on_local_moved against the resolved remote destination.
+                pass
+            elif not upload_deferred:
+                # Clear upload errors directionally and only when the upload actually
+                # resolved the item (not on skipped moves or deferred DataChangedError).
+                upload_resolved = event.status is SyncStatus.Done or (
+                    event.status is SyncStatus.Skipped
+                    and not event.is_moved
+                    and (event.is_file or event.is_deleted)
+                )
+                if upload_resolved:
+                    self.clear_sync_errors_from_event(event, direction=SyncDirection.Up)
+                    self._pending_uploads.discard(event.dbx_path_lower)
+                    if event.dbx_path_from_lower is not None:
+                        self._pending_uploads.discard(event.dbx_path_from_lower)
             self.activity.discard(event)
 
         # Add events to history database.
@@ -2443,17 +4464,137 @@ class SyncEngine:
 
         return event
 
+    def _prepare_pending_upload_move_remap(
+        self, event: SyncEvent, md_to_new: Metadata, *, conflicted: bool = False
+    ) -> tuple[
+        list[SyncErrorEntry], list[str], set[str], set[str], str, str, str, bool
+    ]:
+        """Collects unresolved upload errors and pending retries to remap across a move."""
+        src_lower = event.dbx_path_from_lower
+        dst_lower = md_to_new.path_lower
+        dst_dbx = md_to_new.path_display
+        dst_local = self.to_local_path(dst_dbx)
+        if not src_lower:
+            return [], [], set(), set(), dst_lower, dst_dbx, dst_local, False
+
+        src_errors = self.sync_errors_for_path(src_lower, direction=SyncDirection.Up)
+        matching_pending = [
+            p for p in list(self._pending_uploads) if is_equal_or_child(p, src_lower)
+        ]
+
+        to_remove: set[str] = set()
+        to_add: set[str] = set()
+        if not conflicted and dst_lower != src_lower:
+            for p in list(self._pending_uploads):
+                if is_equal_or_child(p, dst_lower):
+                    to_remove.add(p)
+
+        if dst_lower != src_lower and matching_pending:
+            for pending_path in matching_pending:
+                to_remove.add(pending_path)
+                if pending_path == src_lower:
+                    to_add.add(dst_lower)
+                elif pending_path.startswith(src_lower + "/"):
+                    to_add.add(dst_lower + pending_path[len(src_lower) :])
+                else:
+                    to_add.add(pending_path)
+
+        should_clear_dst_errors = not conflicted and dst_lower != src_lower
+        return (
+            src_errors,
+            matching_pending,
+            to_remove,
+            to_add,
+            dst_lower,
+            dst_dbx,
+            dst_local,
+            should_clear_dst_errors,
+        )
+
+    def _apply_pending_error_remap_in_tx(
+        self,
+        event: SyncEvent,
+        src_errors: list[SyncErrorEntry],
+        dst_lower: str,
+        dst_dbx: str,
+        dst_local: str,
+        *,
+        clear_dst_errors: bool,
+    ) -> None:
+        """Remaps upload error rows inside the caller's active database transaction."""
+        src_lower = event.dbx_path_from_lower
+        if not src_lower:
+            return
+
+        if clear_dst_errors:
+            self.clear_sync_errors_for_path(
+                dst_lower, recursive=True, direction=SyncDirection.Up
+            )
+
+        if not src_errors:
+            return
+
+        def _rewrite_path(path: str, old_prefix: str, new_prefix: str) -> str:
+            if path == old_prefix:
+                return new_prefix
+            if path.startswith(old_prefix + "/"):
+                return new_prefix + path[len(old_prefix) :]
+            return path
+
+        for err_entry in src_errors:
+            self._sync_errors_table.delete_primary_key(err_entry.error_key)
+            new_lower = _rewrite_path(err_entry.dbx_path_lower, src_lower, dst_lower)
+            new_dbx = _rewrite_path(
+                err_entry.dbx_path,
+                event.dbx_path_from or src_lower,
+                dst_dbx,
+            )
+            new_local = _rewrite_path(
+                err_entry.local_path,
+                event.local_path_from or "",
+                dst_local,
+            )
+            self._sync_errors_table.update(
+                SyncErrorEntry(
+                    dbx_path=new_dbx,
+                    dbx_path_lower=new_lower,
+                    dbx_path_from=err_entry.dbx_path_from,
+                    dbx_path_from_lower=err_entry.dbx_path_from_lower,
+                    local_path=new_local,
+                    local_path_from=err_entry.local_path_from,
+                    direction=err_entry.direction,
+                    title=err_entry.title,
+                    message=err_entry.message,
+                    type=err_entry.type,
+                )
+            )
+
     @staticmethod
-    def _wait_for_creation(local_path: str) -> None:
+    def _wait_for_creation(
+        local_path: str,
+        cancel_event: Event | None = None,
+        timeout: float = 10.0,
+    ) -> None:
         """
-        Wait for a file at a path to be created or modified.
+        Wait for a file at a path to stabilize in size, bounded by ``timeout`` and
+        interruptible via ``cancel_event``.
 
         :param local_path: Absolute path to file on drive.
+        :param cancel_event: Optional event signalling sync cancellation.
+        :param timeout: Maximum seconds to wait for a continually growing file.
         """
+        deadline = time.monotonic() + timeout
         try:
-            while True:
+            while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Sync cancelled")
                 size1 = getsize(local_path)
-                time.sleep(0.2)
+                wait_slice = min(0.2, max(0.0, deadline - time.monotonic()))
+                if cancel_event is not None:
+                    if cancel_event.wait(wait_slice):
+                        raise CancelledError("Sync cancelled")
+                else:
+                    time.sleep(wait_slice)
                 size2 = getsize(local_path)
                 if size1 == size2:
                     return
@@ -2497,23 +4638,61 @@ class SyncEngine:
                 local_path_from.encode(),
                 event.local_path.encode(),
             )
+            return SyncStatus.Skipped
 
-        # If a file at the destination should be replaced, remove it first, but only if
-        # its rev matches the rev of the local overwritten file.
-        # The Dropbox API does not allow overwriting a destination file during a move.
-        local_entry = self.get_index_entry(event.dbx_path_lower)
+        assert event.dbx_path_from_lower is not None
 
-        if local_entry and local_entry.is_file:
-            try:
-                self.client.remove(
-                    local_entry.dbx_path_lower, parent_rev=local_entry.rev
-                )
-            except (NotFoundError, FileConflictError):
-                pass
-            else:
-                self._logger.debug(
-                    'Replacing existing file "%s" by move', local_entry.dbx_path_lower
-                )
+        # Journal destination retry intent BEFORE destructive remote operations
+        # (including upload-error-only sources) so a mid-move state-save or SQLite
+        # commit failure over an indexed destination never loses the forced retry.
+        pre_src_errors = self.sync_errors_for_path(
+            event.dbx_path_from_lower, direction=SyncDirection.Up
+        )
+        pre_matching_pending = [
+            p
+            for p in list(self._pending_uploads)
+            if is_equal_or_child(p, event.dbx_path_from_lower)
+        ]
+        pre_journal_paths: set[str] = set()
+        if pre_src_errors or pre_matching_pending:
+            src_prefix = event.dbx_path_from_lower
+            dst_prefix = event.dbx_path_lower
+            for p in {e.dbx_path_lower for e in pre_src_errors} | set(
+                pre_matching_pending
+            ):
+                if p == src_prefix:
+                    pre_journal_paths.add(dst_prefix)
+                elif p.startswith(src_prefix + "/"):
+                    pre_journal_paths.add(dst_prefix + p[len(src_prefix) :])
+                else:
+                    pre_journal_paths.add(p)
+            if pre_journal_paths:
+                self._pending_uploads.update(pre_journal_paths)
+
+        # If a distinct file at the destination should be replaced, remove it first,
+        # but only if its rev matches the rev of the local overwritten file.
+        # Never delete when source and destination share the same normalized key
+        # (case-only rename like `Doc -> doc`), as that would delete the source itself.
+        if event.dbx_path_from_lower != event.dbx_path_lower:
+            local_entry = self.get_index_entry(event.dbx_path_lower)
+
+            if local_entry and local_entry.is_file:
+                if self._is_cancelled():
+                    raise CancelledError("Sync cancelled")
+                try:
+                    self.client.remove(
+                        local_entry.dbx_path_lower, parent_rev=local_entry.rev
+                    )
+                except (NotFoundError, FileConflictError):
+                    pass
+                else:
+                    self._logger.debug(
+                        'Replacing existing file "%s" by move',
+                        local_entry.dbx_path_lower,
+                    )
+
+        if self._is_cancelled():
+            raise CancelledError("Sync cancelled")
 
         # Perform the move.
         try:
@@ -2532,27 +4711,96 @@ class SyncEngine:
             self.rescan(event.local_path)
             return SyncStatus.Skipped
 
-        assert event.dbx_path_from_lower is not None
-        self.remove_node_from_index(event.dbx_path_from_lower)
+        # Fetch all replacement subtree metadata BEFORE any local rename or index
+        # mutation so a listing failure leaves the existing index subtree untouched.
+        descendants: list[Metadata] = []
+        if isinstance(md_to_new, FolderMetadata):
+            descendants = self.client.list_folder(
+                md_to_new.path_lower, recursive=True
+            ).entries
 
-        if self._handle_upload_conflict(md_to_new, event):
+        conflicted = self._handle_upload_conflict(
+            md_to_new, event, remove_from_index=False
+        )
+        if conflicted:
             status = SyncStatus.Conflict
         else:
             status = SyncStatus.Done
             self._logger.debug(
                 'Moved "%s" to "%s" on Dropbox', dbx_path_from, event.dbx_path
             )
-        self._update_index_recursive(md_to_new)
+
+        (
+            src_errors,
+            matching_pending,
+            pending_to_remove,
+            pending_to_add,
+            dst_lower,
+            dst_dbx,
+            dst_local,
+            clear_dst_errors,
+        ) = self._prepare_pending_upload_move_remap(
+            event, md_to_new, conflicted=conflicted
+        )
+
+        # Ensure the final resolved destination retry paths (including autorename
+        # conflicts and error-only retries) are durably persisted BEFORE SQLite commit,
+        # without removing source recovery entries until after SQLite commits.
+        durable_dst_retries: set[str] = set(pending_to_add)
+        if src_errors:
+            src_prefix = event.dbx_path_from_lower
+            for err_entry in src_errors:
+                ep = err_entry.dbx_path_lower
+                if ep == src_prefix:
+                    durable_dst_retries.add(dst_lower)
+                elif ep.startswith(src_prefix + "/"):
+                    durable_dst_retries.add(dst_lower + ep[len(src_prefix) :])
+                else:
+                    durable_dst_retries.add(ep)
+        if durable_dst_retries:
+            self._pending_uploads.update(durable_dst_retries)
+
+        with self._database_access():
+            with self._db.transaction():
+                self.remove_node_from_index(event.dbx_path_from_lower)
+                if conflicted:
+                    self.remove_node_from_index(event.dbx_path_lower)
+                self.update_index_from_dbx_metadata(md_to_new)
+                for desc in descendants:
+                    self.update_index_from_dbx_metadata(desc)
+                self._apply_pending_error_remap_in_tx(
+                    event,
+                    src_errors,
+                    dst_lower,
+                    dst_dbx,
+                    dst_local,
+                    clear_dst_errors=clear_dst_errors,
+                )
+
+        # Only prune superseded source/overwritten/pre-journal pending entries AFTER
+        # both remote move and SQLite transaction have committed.
+        cleanup_remove = set(pending_to_remove)
+        if conflicted and pre_journal_paths:
+            cleanup_remove |= pre_journal_paths - durable_dst_retries
+        cleanup_remove -= durable_dst_retries
+        if cleanup_remove or durable_dst_retries:
+            self._pending_uploads.replace(cleanup_remove, durable_dst_retries)
+
+        if (src_errors or matching_pending) and exists(dst_local):
+            self.rescan(dst_local)
 
         return status
 
     def _update_index_recursive(self, md: Metadata) -> None:
-        self.update_index_from_dbx_metadata(md)
-
+        descendants: list[Metadata] = []
         if isinstance(md, FolderMetadata):
-            result = self.client.list_folder(md.path_lower, recursive=True)
-            for md in result.entries:
+            descendants = self.client.list_folder(md.path_lower, recursive=True).entries
+
+        with self._database_access():
+            with self._db.transaction():
                 self.update_index_from_dbx_metadata(md)
+                for desc in descendants:
+                    self.update_index_from_dbx_metadata(desc)
 
     def _on_local_file_modified(self, event: SyncEvent) -> SyncStatus:
         """
@@ -2571,7 +4819,9 @@ class SyncEngine:
         if self._handle_normalization_conflict(event):
             return SyncStatus.Conflict
 
-        self._wait_for_creation(event.local_path)
+        self._wait_for_creation(
+            event.local_path, cancel_event=self._active_cancel_event()
+        )
 
         # Check if item already exists with identical content.
         if not self._check_requires_upload(event):
@@ -2616,6 +4866,9 @@ class SyncEngine:
                 'Could not upload "%s": the file was modified during upload',
                 event.local_path,
             )
+            self._pending_uploads.add(event.dbx_path_lower)
+            self.rescan(event.local_path)
+            self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
 
         if self._handle_upload_conflict(md_new, event):
@@ -2647,29 +4900,25 @@ class SyncEngine:
         if self._handle_normalization_conflict(event):
             return SyncStatus.Conflict
 
-        self._wait_for_creation(event.local_path)
+        self._wait_for_creation(
+            event.local_path, cancel_event=self._active_cancel_event()
+        )
 
         try:
             if self.client.is_team_space and event.dbx_path.count("/") == 1:
                 md_new = self.client.share_dir(event.dbx_path)
 
                 if not md_new:
-                    # Remote folder has been deleted after creating. Reflect changes
-                    # locally and return.
-                    self._logger.debug(
-                        '"%s" on Dropbox was deleted after creation, '
-                        "deleting local copy",
-                        event.dbx_path,
+                    # Do not delete the local directory when share_dir() cannot confirm
+                    # metadata — it may contain unsynced local children. Treat as a
+                    # retryable sync error instead.
+                    raise SyncError(
+                        "Could not confirm shared folder creation",
+                        f'Dropbox did not return metadata for "{event.dbx_path}". '
+                        "Local folder was preserved and will be retried.",
+                        dbx_path=event.dbx_path,
+                        local_path=event.local_path,
                     )
-                    err = delete(
-                        event.local_path,
-                        force_case_sensitive=not self.is_fs_case_sensitive,
-                    )
-
-                    if err:
-                        raise os_to_maestral_error(err)
-
-                    return SyncStatus.Skipped
             else:
                 md_new = self.client.make_dir(event.dbx_path)
         except FolderConflictError:
@@ -2740,42 +4989,56 @@ class SyncEngine:
             )
             return SyncStatus.Skipped
 
-        local_rev = self.get_local_rev(event.dbx_path_lower)
+        index_entry = self.get_index_entry(event.dbx_path_lower)
+        if index_entry is None:
+            # Never propagate an unindexed deletion event to Dropbox; it may stem from
+            # a transient, ignored, or never-synced local artifact.
+            self._logger.debug(
+                'Skipping deletion of unindexed local path "%s"', event.dbx_path
+            )
+            return SyncStatus.Skipped
+
+        local_rev = index_entry.rev
 
         md = self.client.get_metadata(event.dbx_path, include_deleted=True)
 
-        if not md:
+        if not md or isinstance(md, DeletedMetadata):
             self._logger.debug(
                 'Could not delete "%s": the item does not exist on Dropbox',
                 event.dbx_path,
             )
+            self.remove_node_from_index(event.dbx_path_lower)
             return SyncStatus.Skipped
 
-        if event.is_directory and isinstance(md, FileMetadata):
+        # Verify remote item identity matches our indexed item before deleting, so a
+        # replacement file or folder created remotely at the same path is never lost.
+        if (
+            isinstance(md, (FileMetadata, FolderMetadata))
+            and index_entry.dbx_id
+            and md.id
+            and md.id != index_entry.dbx_id
+        ):
             self._logger.debug(
-                'Expected folder at "%s" but found a file instead, checking '
-                "which one is newer",
+                'Skipping deletion of "%s": remote Dropbox ID %s differs from indexed %s',
+                event.dbx_path,
+                md.id,
+                index_entry.dbx_id,
+            )
+            self.remove_node_from_index(event.dbx_path_lower)
+            return SyncStatus.Skipped
+
+        if (event.is_directory or index_entry.is_directory) and isinstance(
+            md, FileMetadata
+        ):
+            self._logger.debug(
+                'Expected folder at "%s" but found a file instead; skipping deletion',
                 md.path_display,
             )
-            # Don't delete a remote file if it was modified since last sync.
-            if md.server_modified.timestamp() >= self.get_last_sync(
-                event.dbx_path_lower
-            ):
-                self._logger.debug(
-                    'Skipping deletion: remote item "%s" has been modified '
-                    "since last sync",
-                    md.path_display,
-                )
-                # Mark local folder as untracked.
-                self.remove_node_from_index(event.dbx_path_lower)
+            self.remove_node_from_index(event.dbx_path_lower)
+            return SyncStatus.Skipped
 
-                return SyncStatus.Skipped
-
-        if event.is_file and isinstance(md, FolderMetadata):
+        if (event.is_file or index_entry.is_file) and isinstance(md, FolderMetadata):
             # Don't delete a remote folder if we were expecting a file.
-            # TODO: Delete the folder if its children did not change since last sync.
-            #   Is there a way of achieving this without listing the folder or listing
-            #   all changes and checking when they occurred?
             self._logger.debug(
                 'Skipping deletion: expected file at "%s" but found a '
                 "folder instead",
@@ -2786,10 +5049,78 @@ class SyncEngine:
 
             return SyncStatus.Skipped
 
+        if event.is_directory and isinstance(md, FolderMetadata):
+            # Dropbox's parent_rev precondition does not apply to folders; inspect all
+            # remote descendants (including non-downloadable cloud docs) so newer,
+            # replacement, or remote-only content is not destroyed.
+            try:
+                for page in self.client.list_folder_iterator(
+                    event.dbx_path,
+                    recursive=True,
+                    include_non_downloadable_files=True,
+                ):
+                    if self._is_cancelled():
+                        raise CancelledError("Sync cancelled")
+                    for child in page.entries:
+                        if child.path_lower == event.dbx_path_lower:
+                            continue
+                        if isinstance(child, DeletedMetadata):
+                            continue
+                        child_entry = self.get_index_entry(child.path_lower)
+                        if child_entry is None:
+                            self._logger.debug(
+                                'Skipping folder deletion "%s": unindexed or '
+                                'remote-only descendant "%s"',
+                                event.dbx_path,
+                                child.path_display,
+                            )
+                            self.remove_node_from_index(event.dbx_path_lower)
+                            return SyncStatus.Skipped
+                        if isinstance(child, FileMetadata) and (
+                            not child_entry.is_file
+                            or child_entry.rev != child.rev
+                            or (
+                                bool(child_entry.dbx_id)
+                                and bool(child.id)
+                                and child_entry.dbx_id != child.id
+                            )
+                        ):
+                            self._logger.debug(
+                                'Skipping folder deletion "%s": remote file "%s" '
+                                "changed or replaced since last sync",
+                                event.dbx_path,
+                                child.path_display,
+                            )
+                            self.remove_node_from_index(event.dbx_path_lower)
+                            return SyncStatus.Skipped
+                        if isinstance(child, FolderMetadata) and (
+                            not child_entry.is_directory
+                            or (
+                                bool(child_entry.dbx_id)
+                                and bool(child.id)
+                                and child_entry.dbx_id != child.id
+                            )
+                        ):
+                            self._logger.debug(
+                                'Skipping folder deletion "%s": remote folder "%s" '
+                                "changed or replaced since last sync",
+                                event.dbx_path,
+                                child.path_display,
+                            )
+                            self.remove_node_from_index(event.dbx_path_lower)
+                            return SyncStatus.Skipped
+            except NotFoundError:
+                self.remove_node_from_index(event.dbx_path_lower)
+                return SyncStatus.Skipped
+
+        if self._is_cancelled():
+            raise CancelledError("Sync cancelled")
+
         try:
             # Will only perform delete if Dropbox remote rev matches `local_rev`.
             self.client.remove(
-                event.dbx_path, parent_rev=local_rev if event.is_file else None
+                event.dbx_path,
+                parent_rev=local_rev if (event.is_file and local_rev != "folder") else None,
             )
             status = SyncStatus.Done
         except NotFoundError:
@@ -2810,7 +5141,9 @@ class SyncEngine:
 
         return status
 
-    def _handle_upload_conflict(self, md_new: Metadata, event: SyncEvent) -> bool:
+    def _handle_upload_conflict(
+        self, md_new: Metadata, event: SyncEvent, *, remove_from_index: bool = True
+    ) -> bool:
         """
         If a conflicting copy was created by Dropbox during the upload, we mirror the
         remote changes locally. This method can only be used for added, changed and
@@ -2843,10 +5176,14 @@ class SyncEngine:
         event_cls = DirMovedEvent if isdir(event.local_path) else FileMovedEvent
         with self.fs_events.ignore(event_cls(event.local_path, local_path_cc)):
             with convert_api_errors():
-                move(event.local_path, local_path_cc, raise_error=True)
+                with self._preserve_exclusions_across_move(
+                    event.local_path, local_path_cc
+                ):
+                    move(event.local_path, local_path_cc, raise_error=True)
 
-        # Delete entry of old path.
-        self.remove_node_from_index(event.dbx_path_lower)
+        # Delete entry of old path unless caller handles it inside a transaction.
+        if remove_from_index:
+            self.remove_node_from_index(event.dbx_path_lower)
         self._logger.debug(
             'Upload conflict: renamed "%s" to "%s"',
             event.dbx_path,
@@ -2875,6 +5212,21 @@ class SyncEngine:
                 event.content_hash == md_old.content_hash
                 and event.symlink_target == md_old.symlink_target
             ):
+                # Re-verify directly from disk bytes before skipping an upload and
+                # clearing any retry protection (defeats same-jiffy mtime-restored
+                # in-place edits where cached metadata could appear unchanged).
+                if exists(event.local_path):
+                    fresh_hash = self.get_local_hash(
+                        event.local_path, ignore_cache=True
+                    )
+                    fresh_symlink = get_symlink_target(event.local_path)
+                    if (
+                        fresh_hash != md_old.content_hash
+                        or fresh_symlink != md_old.symlink_target
+                    ):
+                        if fresh_hash is not None:
+                            event.content_hash = fresh_hash
+                        return True
                 # File contents are identical, do not upload.
                 change_type = "Modification" if event.is_changed else "Creation"
                 self._logger.debug(
@@ -2970,7 +5322,7 @@ class SyncEngine:
                         for e in download_res
                     )
 
-                    if self._cancel_requested.is_set():
+                    if self._is_cancelled():
                         raise CancelledError("Sync cancelled")
 
             except SyncError as e:
@@ -3047,7 +5399,7 @@ class SyncEngine:
                 if not is_indexing:
                     self.notify_user(downloaded)
 
-                if self._cancel_requested.is_set():
+                if self._is_cancelled():
                     raise CancelledError("Sync cancelled")
 
                 # Free memory early to prevent fragmentation.
@@ -3109,6 +5461,7 @@ class SyncEngine:
         :returns: List of changes that were made to local files and bool indicating if
             all download syncs were successful.
         """
+        self.ensure_relocation_reconciled()
         results: list[SyncEvent] = []
 
         if len(sync_events) == 0:
@@ -3133,11 +5486,15 @@ class SyncEngine:
 
             if is_excluded:
                 if event.is_deleted:
-                    # Remove deleted item and its children from the excluded list.
+                    # Remove deleted item and its children from the excluded list,
+                    # except paths covered by active exclusion cleanup or
+                    # preserve_local protection so remote deletions never restore
+                    # staged private trees or silently un-exclude local siblings.
                     new_excluded = {
                         path
                         for path in new_excluded
                         if not is_equal_or_child(path, event.dbx_path_lower)
+                        or self.has_pending_excluded_cleanup_covering(path)
                     }
 
             else:
@@ -3153,7 +5510,12 @@ class SyncEngine:
                 # Housekeeping.
                 self.activity.add(event)
 
+        removed_exclusions = self.excluded_items - new_excluded
         self.excluded_items = new_excluded
+        if removed_exclusions:
+            self.update_pending_exclusions_for_include(new_excluded, removed_exclusions)
+
+        bound_create_local = self._bind_current_cancel(self._create_local_entry)
 
         # Apply deleted items.
         if deleted:
@@ -3161,7 +5523,7 @@ class SyncEngine:
 
         for level in sorted(deleted):
             res = do_parallel(
-                self._create_local_entry,
+                bound_create_local,
                 deleted[level],
                 on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
                 thread_name_prefix="maestral-download-pool",
@@ -3174,16 +5536,21 @@ class SyncEngine:
 
         for level in sorted(folders):
             res = do_parallel(
-                self._create_local_entry,
+                bound_create_local,
                 folders[level],
                 on_progress=lambda x, y: self._logger.info(f"Creating folder {x}/{y}"),
                 thread_name_prefix="maestral-download-pool",
             )
             results.extend(res)
 
+        # Prepare cache dir on the coordinating thread before dispatching parallel
+        # file downloads.
+        if files:
+            self.ensure_cache_dir_present()
+
         # Apply created files.
         res = do_parallel(
-            self._create_local_entry,
+            bound_create_local,
             files,
             on_progress=lambda x, y: self._logger.info(f"Syncing ↓ {x}/{y}"),
             thread_name_prefix="maestral-download-pool",
@@ -3344,6 +5711,28 @@ class SyncEngine:
         with convert_api_errors(event.dbx_path, event.local_path):
             local_symlink_target = get_symlink_target(event.local_path)
 
+        has_upload_errors = (
+            len(
+                self.sync_errors_for_path(
+                    event.dbx_path_lower, direction=SyncDirection.Up
+                )
+            )
+            > 0
+            or any(
+                is_equal_or_child(pending_path, event.dbx_path_lower)
+                for pending_path in self._pending_uploads
+            )
+        )
+
+        if event.is_deleted and has_upload_errors:
+            # Preserve local files/folders with unresolved upload errors even across
+            # repeated tombstones where the index entry was already dropped.
+            self._logger.debug(
+                'Unresolved upload error for "%s" on remote deletion: conflict',
+                event.dbx_path,
+            )
+            return Conflict.Conflict
+
         if event.rev == local_rev:
             # Local change has the same rev. The local item (or deletion) must be newer
             # and not yet synced or identical to the remote state. Don't overwrite.
@@ -3355,7 +5744,8 @@ class SyncEngine:
             return Conflict.LocalNewerOrIdentical
 
         elif (
-            event.content_hash == self.get_local_hash(event.local_path)
+            event.content_hash
+            == self.get_local_hash(event.local_path, ignore_cache=has_upload_errors)
             and event.symlink_target == local_symlink_target
         ):
             # Content hashes are equal, therefore items are identical. Folders will
@@ -3364,14 +5754,7 @@ class SyncEngine:
                 'Equal content hashes for "%s": no conflict', event.dbx_path
             )
             return Conflict.Identical
-        elif (
-            len(
-                self.sync_errors_for_path(
-                    event.dbx_path_lower, direction=SyncDirection.Up
-                )
-            )
-            > 0
-        ):
+        elif has_upload_errors:
             # Local version could not be uploaded due to a sync error. Do not
             # over-write unsynced changes but declare a conflict.
             self._logger.debug(
@@ -3402,13 +5785,76 @@ class SyncEngine:
             )
             return Conflict.Conflict
 
-    def _ctime_newer_than_last_sync(self, local_path: str) -> bool:
+    def _has_ambiguous_path_segment(self, local_path: str) -> bool:
+        """
+        Checks every path component from ``dropbox_path`` down to ``local_path`` for
+        multiple physical sibling entries sharing the same Dropbox-normalized key
+        (e.g. NFC + NFD directories/files or case-variant siblings on Linux).
+
+        Fails closed (returns ``True``) if sibling enumeration fails with an OSError
+        other than ``FileNotFoundError`` / ``NotADirectoryError`` so ambiguous or
+        unverifiable local items are preserved rather than deleted.
+        """
+        if not self.dropbox_path:
+            return False
+        try:
+            rel = osp.relpath(local_path, self.dropbox_path)
+        except ValueError:
+            return False
+        if rel == "." or rel == ".." or rel.startswith(".." + osp.sep):
+            return False
+
+        cur_parent = self.dropbox_path
+        for seg in rel.split(osp.sep):
+            target_norm = normalize(seg)
+            matches = 0
+            try:
+                with os.scandir(cur_parent) as pit:
+                    for entry in pit:
+                        if self.is_excluded(entry.path):
+                            continue
+                        if normalize(entry.name) == target_norm:
+                            matches += 1
+                            if matches > 1:
+                                return True
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError:
+                return True
+            cur_parent = osp.join(cur_parent, seg)
+
+        return False
+
+    def _file_has_unsynced_changes(
+        self, local_path: str, stat: os.stat_result, index_entry: IndexEntry
+    ) -> bool:
+        """
+        Returns True if an indexed local file/symlink differs from its last synced
+        state. Verifies live symlink targets and content hashes whenever recorded,
+        falling back to per-file ``last_sync`` comparison only when no content hash
+        is available.
+        """
+        if S_ISLNK(stat.st_mode):
+            return get_symlink_target(local_path) != index_entry.symlink_target
+        if index_entry.symlink_target is not None:
+            return True
+        if index_entry.content_hash is not None:
+            live_hash, _ = content_hash_with_stat(local_path)
+            return live_hash != index_entry.content_hash
+        file_last_sync = index_entry.last_sync or 0.0
+        return stat.st_ctime > file_last_sync
+
+    def _ctime_newer_than_last_sync(
+        self, local_path: str, *, check_ancestors: bool = True
+    ) -> bool:
         """
         Checks if a local item has any unsynced changes. This is by comparing its ctime
         to the ``last_sync`` time saved in our index. In case of folders, we recursively
         check the ctime of children.
 
         :param local_path: Local path of item to check.
+        :param check_ancestors: Whether to verify uniqueness of ``local_path`` and its
+            ancestor segments against normalized-name siblings.
         :returns: Whether the local item has unsynced changes.
         """
         if self.is_excluded(local_path):
@@ -3416,6 +5862,8 @@ class SyncEngine:
             return False
 
         dbx_path_lower = self.to_dbx_path_lower(local_path)
+        if self.is_pending_excluded_deletion(dbx_path_lower):
+            return True
         index_entry = self.get_index_entry(dbx_path_lower)
 
         with convert_api_errors(local_path=local_path):  # Catch OSErrors.
@@ -3426,28 +5874,69 @@ class SyncEngine:
                 # but confirm absence from index.
                 return index_entry is not None
 
+            if check_ancestors and self._has_ambiguous_path_segment(local_path):
+                return True
+
             if S_ISDIR(stat.st_mode):
-                # Don't check ctime for folders but compare to index entry type.
+                # Don't check ctime for folders but compare to index entry type
+                # (and exact casing on case-sensitive filesystems).
                 if index_entry is None or index_entry.is_file:
                     return True
+                if self.is_fs_case_sensitive and not equal_but_for_unicode_norm(
+                    self.to_local_path_from_cased(index_entry.dbx_path_cased),
+                    local_path,
+                ):
+                    return True
 
-                # Recurse over children.
+                # Recurse over children. Track normalized Dropbox keys so distinct
+                # NFC/NFD (or case-variant) physical siblings sharing one Dropbox key
+                # are never silently deleted by a remote folder tombstone.
+                seen_dbx_keys: set[str] = set()
                 with os.scandir(local_path) as it:
                     for entry in it:
+                        if self.is_excluded(entry.path):
+                            continue
+                        child_dbx_path_lower = self.to_dbx_path_lower(entry.path)
+                        if self.is_pending_excluded_deletion(child_dbx_path_lower):
+                            continue
+                        if child_dbx_path_lower in seen_dbx_keys:
+                            return True
+                        seen_dbx_keys.add(child_dbx_path_lower)
                         if entry.is_dir(follow_symlinks=False):
-                            if self._ctime_newer_than_last_sync(entry.path):
+                            if self._ctime_newer_than_last_sync(
+                                entry.path, check_ancestors=False
+                            ):
                                 return True
-                        elif not self.is_excluded(entry.name):
-                            child_dbx_path_lower = self.to_dbx_path_lower(entry.path)
-                            ctime = entry.stat(follow_symlinks=False).st_ctime
-                            if ctime > self.get_last_sync(child_dbx_path_lower):
+                        else:
+                            child_entry = self.get_index_entry(child_dbx_path_lower)
+                            if child_entry is None or child_entry.is_directory:
+                                return True
+                            if self.is_fs_case_sensitive and not equal_but_for_unicode_norm(
+                                self.to_local_path_from_cased(
+                                    child_entry.dbx_path_cased
+                                ),
+                                entry.path,
+                            ):
+                                return True
+                            child_st = entry.stat(follow_symlinks=False)
+                            if self._file_has_unsynced_changes(
+                                entry.path, child_st, child_entry
+                            ):
                                 return True
 
                 return False
 
             else:
-                # Check our ctime against index.
-                return stat.st_ctime > self.get_last_sync(dbx_path_lower)
+                # An unindexed local file, type mismatch, or case-distinct / NFC+NFD
+                # sibling on a case-sensitive filesystem must be treated as unsynced.
+                if index_entry is None or index_entry.is_directory:
+                    return True
+                if self.is_fs_case_sensitive and not equal_but_for_unicode_norm(
+                    self.to_local_path_from_cased(index_entry.dbx_path_cased),
+                    local_path,
+                ):
+                    return True
+                return self._file_has_unsynced_changes(local_path, stat, index_entry)
 
     def _get_ctime(self, local_path: str) -> float:
         """
@@ -3466,7 +5955,7 @@ class SyncEngine:
                     for entry in it:
                         if entry.is_dir(follow_symlinks=False):
                             child_ctime = self._get_ctime(entry.path)
-                        elif not self.is_excluded(entry.name):
+                        elif not self.is_excluded(entry.path):
                             child_ctime = entry.stat(follow_symlinks=False).st_ctime
                         else:
                             child_ctime = -1.0
@@ -3547,7 +6036,7 @@ class SyncEngine:
             ``True`` if the change already existed, ``False`` in case of a sync error
             and ``None`` if cancelled.
         """
-        if self._cancel_requested.is_set():
+        if self._is_cancelled():
             raise CancelledError("Sync cancelled")
 
         self._slow_down()
@@ -3570,7 +6059,11 @@ class SyncEngine:
             self._handle_sync_error(e, direction=SyncDirection.Down)
             event.status = SyncStatus.Failed
         else:
-            self.clear_sync_errors_from_event(event)
+            # Always clear download errors directionally; only clear upload errors
+            # when a non-deletion remote change cleanly replaced local content.
+            self.clear_sync_errors_from_event(event, direction=SyncDirection.Down)
+            if not event.is_deleted and event.status is SyncStatus.Done:
+                self.clear_sync_errors_from_event(event, direction=SyncDirection.Up)
             self.activity.discard(event)
 
         # Add events to history database.
@@ -3616,6 +6109,448 @@ class SyncEngine:
             suffix = f"conflicted copy {date}"
         return generate_cc_name(local_path, suffix)
 
+    @contextmanager
+    def _preserve_exclusions_across_move(
+        self, src_path: str, dest_path: str
+    ) -> Iterator[None]:
+        """
+        Persists ``preserve_local`` exclusions at ``dest_path`` for any excluded
+        descendants under ``src_path`` BEFORE executing the local move, rolling
+        back if the move fails. Uses ``_excluded_lock`` (never ``sync_lock``)
+        so worker threads inside ``do_parallel()`` cannot deadlock.
+        """
+        src_lower = self.to_dbx_path_lower(src_path)
+        dst_lower = self.to_dbx_path_lower(dest_path)
+        suffixes: list[str] = []
+        seen: set[str] = set()
+        for ex_path in self.excluded_items:
+            if is_equal_or_child(ex_path, src_lower):
+                suf = removeprefix(ex_path, src_lower)
+                if suf not in seen:
+                    seen.add(suf)
+                    suffixes.append(suf)
+        for _, rec in self._iter_pending_exclusions():
+            rec_dbx = rec.get("dbx_path")
+            if isinstance(rec_dbx, str) and is_equal_or_child(rec_dbx, src_lower):
+                if rec.get("preserve_local") or self.is_excluded_by_user(rec_dbx):
+                    suf = removeprefix(rec_dbx, src_lower)
+                    if suf not in seen:
+                        seen.add(suf)
+                        suffixes.append(suf)
+        if not suffixes:
+            yield
+            return
+        moved_protected = [dst_lower + suf for suf in suffixes]
+        with self._excluded_lock:
+            old_ex = self.excluded_items
+            new_ex = old_ex | set(moved_protected)
+            added_exclusions = new_ex - old_ex
+            added_markers = self.register_preserved_local_exclusions(
+                moved_protected, new_ex
+            )
+            try:
+                self.excluded_items = new_ex
+            except Exception:
+                for raw_m in added_markers:
+                    try:
+                        self.discard_pending_excluded_deletion(raw_m)
+                    except Exception:
+                        pass
+                raise
+        try:
+            yield
+        except Exception:
+            with self._excluded_lock:
+                if added_exclusions:
+                    try:
+                        self.excluded_items = self.excluded_items - added_exclusions
+                    except Exception:
+                        pass
+                for raw_m in added_markers:
+                    try:
+                        self.discard_pending_excluded_deletion(raw_m)
+                    except Exception:
+                        pass
+            raise
+
+    def _move_to_conflict_copy(
+        self,
+        src_path: str,
+        base_local_path: str,
+        change_dbid: str | None,
+        *,
+        dbx_path: str | None = None,
+    ) -> str:
+        """
+        Atomically moves ``src_path`` to a non-colliding conflicted-copy path
+        based on ``base_local_path``, retrying with fresh names if a concurrent
+        process occupies the chosen destination.
+        """
+        ev_cls = DirMovedEvent if isdir(src_path) else FileMovedEvent
+        for attempt in range(16):
+            if attempt < 8:
+                cc_local_path = self._local_cc_filename(base_local_path, change_dbid)
+            else:
+                cc_local_path = generate_cc_name(
+                    base_local_path,
+                    suffix=f"conflicted copy {uuid.uuid4().hex[:8]}",
+                )
+            try:
+                with self.fs_events.ignore(ev_cls(src_path, cc_local_path)):
+                    with self._preserve_exclusions_across_move(src_path, cc_local_path):
+                        move(
+                            src_path,
+                            cc_local_path,
+                            raise_error=True,
+                            overwrite=False,
+                        )
+                return cc_local_path
+            except FileExistsError:
+                continue
+            except OSError as err:
+                raise os_to_maestral_error(
+                    err, dbx_path=dbx_path, local_path=base_local_path
+                ) from err
+        raise os_to_maestral_error(
+            FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), base_local_path),
+            dbx_path=dbx_path,
+            local_path=base_local_path,
+        )
+
+    @contextmanager
+    def _best_effort_read_lease(self, fd: int) -> Iterator[bool]:
+        """
+        Best-effort acquires a Linux ``F_SETLEASE(F_RDLCK)`` on ``fd`` for the
+        duration of the ``with`` block.
+
+        Yields ``True`` ONLY when ``F_SETLEASE`` returns ``EAGAIN`` (proving
+        another process holds the file open for writing). Yields ``False`` when
+        the lease is acquired OR when leases are unavailable (macOS, foreign-owned
+        files returning ``EACCES``/``EPERM``, or unsupported filesystems).
+        """
+        lease_acquired = False
+        active_writer = False
+        if (
+            fcntl is not None
+            and _F_SETLEASE is not None
+            and _F_RDLCK is not None
+            and _ensure_lease_signal_safe(self._logger)
+        ):
+            try:
+                fcntl.fcntl(fd, _F_SETLEASE, _F_RDLCK)
+                lease_acquired = True
+            except OSError as err:
+                if err.errno == errno.EAGAIN:
+                    active_writer = True
+                # EACCES/EPERM/EINVAL/EOPNOTSUPP/ENOSYS -> lease unavailable;
+                # fall through to stat/hash verification without blocking deletion.
+        try:
+            yield active_writer
+        finally:
+            if (
+                lease_acquired
+                and fcntl is not None
+                and _F_SETLEASE is not None
+                and _F_UNLCK is not None
+            ):
+                try:
+                    fcntl.fcntl(fd, _F_SETLEASE, _F_UNLCK)
+                except OSError:
+                    pass
+
+    def _has_active_writer(self, local_path: str) -> bool:
+        """
+        Best-effort probe returning ``True`` ONLY if another process currently
+        holds ``local_path`` open for writing (Linux ``F_SETLEASE`` -> ``EAGAIN``).
+        Returns ``False`` when leases are unavailable (macOS, foreign-owned files).
+        """
+        if (
+            fcntl is None
+            or _F_SETLEASE is None
+            or _F_RDLCK is None
+            or not _ensure_lease_signal_safe(self._logger)
+        ):
+            return False
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(local_path, flags)
+        except OSError:
+            return False
+        try:
+            st = os.fstat(fd)
+            if not S_ISREG(st.st_mode):
+                return False
+            with self._best_effort_read_lease(fd) as active_writer:
+                return active_writer
+        except OSError:
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _verify_local_file_stat_matches_index(
+        self, local_path: str, index_entry: IndexEntry | None
+    ) -> os.stat_result | None:
+        """
+        Verifies ``local_path`` against ``index_entry`` directly against disk
+        bytes (without writing to SQLite ``hash_cache``) and returns the exact
+        verified ``os.stat_result``, or ``None`` if anything differs or an active
+        open writer is detected.
+        """
+        if index_entry is None or index_entry.is_directory:
+            return None
+        if self.is_fs_case_sensitive and not equal_but_for_unicode_norm(
+            self.to_local_path_from_cased(index_entry.dbx_path_cased), local_path
+        ):
+            return None
+        try:
+            st = os.lstat(local_path)
+        except OSError:
+            return None
+        if S_ISLNK(st.st_mode):
+            try:
+                if (
+                    index_entry.symlink_target is not None
+                    and get_symlink_target(local_path) == index_entry.symlink_target
+                ):
+                    return st
+                return None
+            except OSError:
+                return None
+        if not S_ISREG(st.st_mode) or index_entry.symlink_target is not None:
+            return None
+        if index_entry.content_hash is not None:
+            try:
+                live_hash, hashed_st = content_hash_with_stat(local_path)
+            except OSError:
+                return None
+            if (
+                live_hash != index_entry.content_hash
+                or hashed_st is None
+                or not S_ISREG(hashed_st.st_mode)
+            ):
+                return None
+            verified_st = hashed_st
+        else:
+            if index_entry.last_sync is None or st.st_ctime > index_entry.last_sync:
+                return None
+            verified_st = st
+        if self._has_active_writer(local_path):
+            return None
+        try:
+            post_st = os.lstat(local_path)
+        except OSError:
+            return None
+        if not S_ISREG(post_st.st_mode) or (
+            post_st.st_dev,
+            post_st.st_ino,
+            post_st.st_size,
+            post_st.st_mtime_ns,
+            post_st.st_ctime_ns,
+        ) != (
+            verified_st.st_dev,
+            verified_st.st_ino,
+            verified_st.st_size,
+            verified_st.st_mtime_ns,
+            verified_st.st_ctime_ns,
+        ):
+            return None
+        return verified_st
+
+    def _verify_local_file_matches_index(
+        self, local_path: str, index_entry: IndexEntry | None
+    ) -> bool:
+        """
+        Returns True ONLY if ``local_path`` matches ``index_entry`` in type,
+        case-sensitive path spelling, symlink target or content hash, and has no
+        active open writer detected via best-effort lease probe.
+        """
+        return (
+            self._verify_local_file_stat_matches_index(local_path, index_entry)
+            is not None
+        )
+
+    def _verify_and_unlink_indexed_file(
+        self, local_path: str, index_entry: IndexEntry | None
+    ) -> bool:
+        """
+        Verifies ``local_path`` against ``index_entry`` and unlinks it while
+        briefly holding a best-effort Linux read lease (when available). Never
+        writes to SQLite between hashing and unlinking, and re-validates against
+        the exact ``stat`` captured during hashing.
+        """
+        pre_st = self._verify_local_file_stat_matches_index(local_path, index_entry)
+        if pre_st is None:
+            return False
+
+        if S_ISLNK(pre_st.st_mode):
+            try:
+                if (
+                    index_entry is None
+                    or index_entry.symlink_target is None
+                    or get_symlink_target(local_path) != index_entry.symlink_target
+                ):
+                    return False
+                os.unlink(local_path)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+
+        if (
+            not S_ISREG(pre_st.st_mode)
+            or index_entry is None
+            or index_entry.symlink_target is not None
+        ):
+            return False
+
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(local_path, flags)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
+        try:
+            fd_st = os.fstat(fd)
+            if not S_ISREG(fd_st.st_mode) or (
+                fd_st.st_dev,
+                fd_st.st_ino,
+                fd_st.st_size,
+                fd_st.st_mtime_ns,
+                fd_st.st_ctime_ns,
+            ) != (
+                pre_st.st_dev,
+                pre_st.st_ino,
+                pre_st.st_size,
+                pre_st.st_mtime_ns,
+                pre_st.st_ctime_ns,
+            ):
+                return False
+            with self._best_effort_read_lease(fd) as active_writer:
+                if active_writer:
+                    return False
+                cur_st = os.lstat(local_path)
+                if (
+                    cur_st.st_dev,
+                    cur_st.st_ino,
+                    cur_st.st_size,
+                    cur_st.st_mtime_ns,
+                    cur_st.st_ctime_ns,
+                ) != (
+                    fd_st.st_dev,
+                    fd_st.st_ino,
+                    fd_st.st_size,
+                    fd_st.st_mtime_ns,
+                    fd_st.st_ctime_ns,
+                ):
+                    return False
+                os.unlink(local_path)
+                return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _delete_verified_team_entry(self, entry_path: str) -> bool:
+        """
+        Post-order removes a synced file or directory ONLY when every node matches
+        its index entry and has no active open writer. Works cleanly on both Linux
+        and macOS. Returns ``True`` if completely removed, ``False`` if anything
+        was preserved.
+        """
+
+        def _delete_node(path: str) -> bool:
+            node_lower = self.to_dbx_path_lower(path)
+            if self.is_pending_excluded_deletion(node_lower):
+                return False
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            idx_entry = self.get_index_entry_for_local_path(path)
+            if idx_entry is None:
+                return False
+            if S_ISDIR(st.st_mode):
+                if not idx_entry.is_directory:
+                    return False
+                if self.is_fs_case_sensitive and not equal_but_for_unicode_norm(
+                    self.to_local_path_from_cased(idx_entry.dbx_path_cased), path
+                ):
+                    return False
+                all_removed = True
+                try:
+                    with os.scandir(path) as it:
+                        children = list(it)
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    return False
+                seen_keys: set[str] = set()
+                for child in children:
+                    ckey = self.to_dbx_path_lower(child.path)
+                    if self.is_pending_excluded_deletion(ckey) or self.is_excluded(
+                        child.path
+                    ):
+                        continue
+                    if ckey in seen_keys:
+                        return False
+                    seen_keys.add(ckey)
+                for child in children:
+                    child_lower = self.to_dbx_path_lower(child.path)
+                    if self.is_pending_excluded_deletion(child_lower):
+                        all_removed = False
+                        continue
+                    if self.is_excluded(child.path):
+                        if (
+                            self._delete_excluded_tree_best_effort(child.path)
+                            is not None
+                            or exists(child.path)
+                        ):
+                            all_removed = False
+                        continue
+                    if self.is_excluded_by_user(child_lower):
+                        all_removed = False
+                        continue
+                    if not _delete_node(child.path):
+                        all_removed = False
+                if not all_removed:
+                    return False
+                try:
+                    os.rmdir(path)
+                    self.remove_node_from_index(idx_entry.dbx_path_lower)
+                    return True
+                except FileNotFoundError:
+                    self.remove_node_from_index(idx_entry.dbx_path_lower)
+                    return True
+                except OSError:
+                    return False
+            removed_file = self._verify_and_unlink_indexed_file(path, idx_entry)
+            if removed_file:
+                self.remove_node_from_index(idx_entry.dbx_path_lower)
+            return removed_file
+
+        return _delete_node(entry_path)
+
     def _on_remote_file(self, event: SyncEvent) -> SyncStatus:
         """
         Applies a remote file change or creation locally.
@@ -3625,10 +6560,6 @@ class SyncEngine:
             are made.
         """
         self._apply_case_change(event)
-
-        # Store the new entry at the given path in your local state. If the required
-        # parent folders don’t exist yet, create them. If there’s already something else
-        # at the given path, replace it and remove all its children.
 
         conflict_check = self._check_download_conflict(event)
 
@@ -3642,16 +6573,68 @@ class SyncEngine:
         self._ensure_parent(event)
 
         if event.symlink_target is not None:
-            # Don't download but reproduce symlink locally.
+            # Reproduce symlink locally without overwriting unsynced content.
+            if conflict_check == Conflict.Conflict:
+                cc_local_path = self._move_to_conflict_copy(
+                    event.local_path,
+                    event.local_path,
+                    event.change_dbid,
+                    dbx_path=event.dbx_path,
+                )
+                self.rescan(cc_local_path)
+                status = SyncStatus.Conflict
+            else:
+                status = SyncStatus.Done
+            if isdir(event.local_path):
+                with self.fs_events.ignore(DirDeletedEvent(event.local_path)):
+                    removed = self._delete_verified_team_entry(event.local_path)
+                if not removed and exists(event.local_path):
+                    cc_local_path = self._move_to_conflict_copy(
+                        event.local_path,
+                        event.local_path,
+                        event.change_dbid,
+                        dbx_path=event.dbx_path,
+                    )
+                    self.rescan(cc_local_path)
+                    status = SyncStatus.Conflict
+            elif exists(event.local_path):
+                old_entry = self.get_index_entry(event.dbx_path_lower)
+                with self.fs_events.ignore(FileDeletedEvent(event.local_path)):
+                    removed = self._verify_and_unlink_indexed_file(
+                        event.local_path, old_entry
+                    )
+                if not removed and exists(event.local_path):
+                    cc_local_path = self._move_to_conflict_copy(
+                        event.local_path,
+                        event.local_path,
+                        event.change_dbid,
+                        dbx_path=event.dbx_path,
+                    )
+                    self.rescan(cc_local_path)
+                    status = SyncStatus.Conflict
+
             with self.fs_events.ignore(
                 FileCreatedEvent(event.local_path), recursive=False
             ):
                 with convert_api_errors(dbx_path=event.dbx_path):
-                    os.symlink(event.symlink_target, event.local_path)
+                    for _sym_attempt in range(5):
+                        try:
+                            os.symlink(event.symlink_target, event.local_path)
+                            break
+                        except FileExistsError:
+                            cc_local_path = self._move_to_conflict_copy(
+                                event.local_path,
+                                event.local_path,
+                                event.change_dbid,
+                                dbx_path=event.dbx_path,
+                            )
+                            self.rescan(cc_local_path)
+                            status = SyncStatus.Conflict
+                            if _sym_attempt == 4:
+                                raise
                     stat = os.lstat(event.local_path)
-            status = SyncStatus.Done
         else:
-            # We download to a temporary file first (this may take some time).
+            # Download to a temporary file first (client.download stream-verifies hash).
             tmp_fname = self._new_tmp_file()
 
             try:
@@ -3661,21 +6644,17 @@ class SyncEngine:
                     )
                 event = SyncEvent.from_metadata(md, self)
             except SyncError as err:
-                # Replace rev number with path.
                 err.dbx_path = event.dbx_path
                 raise err
 
-            # Re-check for conflict and move the conflict
-            # out of the way if anything has changed.
+            # Re-check for conflict and move local item aside if anything diverged.
             if self._check_download_conflict(event) == Conflict.Conflict:
-                cc_local_path = self._local_cc_filename(
-                    event.local_path, event.change_dbid
+                cc_local_path = self._move_to_conflict_copy(
+                    event.local_path,
+                    event.local_path,
+                    event.change_dbid,
+                    dbx_path=event.dbx_path,
                 )
-                event_cls = DirMovedEvent if isdir(event.local_path) else FileMovedEvent
-                with self.fs_events.ignore(event_cls(event.local_path, cc_local_path)):
-                    with convert_api_errors():
-                        move(event.local_path, cc_local_path, raise_error=True)
-
                 self._logger.debug(
                     'Download conflict: renamed "%s" to "%s"',
                     event.local_path,
@@ -3686,47 +6665,301 @@ class SyncEngine:
             else:
                 status = SyncStatus.Done
 
+            # If a local directory still occupies the target, verify and remove or preserve it.
             if isdir(event.local_path):
                 with self.fs_events.ignore(DirDeletedEvent(event.local_path)):
-                    delete(
+                    removed_dir = self._delete_verified_team_entry(event.local_path)
+                if not removed_dir and exists(event.local_path):
+                    cc_local_path = self._move_to_conflict_copy(
                         event.local_path,
-                        force_case_sensitive=not self.is_fs_case_sensitive,
+                        event.local_path,
+                        event.change_dbid,
+                        dbx_path=event.dbx_path,
                     )
+                    self.rescan(cc_local_path)
+                    status = SyncStatus.Conflict
+
+            old_entry = self.get_index_entry(event.dbx_path_lower)
+            preserve_metadata = bool(old_entry and event.dbx_id == old_entry.dbx_id)
+
+            # Decide whether atomic in-place replace is safe (existing verified indexed
+            # file/symlink) vs non-overwriting install (fresh path or preserved conflict).
+            can_atomic_replace = False
+            verified_replace_st: os.stat_result | None = None
+            if exists(event.local_path) and not isdir(event.local_path):
+                if preserve_metadata:
+                    copy_file_metadata(event.local_path, tmp_fname)
+                verified_replace_st = self._verify_local_file_stat_matches_index(
+                    event.local_path, old_entry
+                )
+                if verified_replace_st is not None:
+                    can_atomic_replace = True
+                else:
+                    cc_local_path = self._move_to_conflict_copy(
+                        event.local_path,
+                        event.local_path,
+                        event.change_dbid,
+                        dbx_path=event.dbx_path,
+                    )
+                    self.rescan(cc_local_path)
+                    status = SyncStatus.Conflict
 
             ignore_events: list[FileSystemEvent] = [
                 FileMovedEvent(tmp_fname, event.local_path)
             ]
-
-            # Preserve permissions of the destination file if we are only syncing an
-            # update to the file content (Dropbox ID of the file remains the same).
-            old_entry = self.get_index_entry(event.dbx_path_lower)
-            preserve_metadata = bool(old_entry and event.dbx_id == old_entry.dbx_id)
-
-            if isfile(event.local_path):
-                # Ignore FileDeletedEvent when replacing old file.
+            if can_atomic_replace:
                 ignore_events.append(FileDeletedEvent(event.local_path))
 
-            # Move the downloaded file to its destination.
             with self.fs_events.ignore(*ignore_events, recursive=False):
                 with convert_api_errors(
                     dbx_path=event.dbx_path, local_path=event.local_path
                 ):
-                    stat = os.lstat(tmp_fname)
-                    move(
-                        tmp_fname,
-                        event.local_path,
-                        keep_target_permissions=preserve_metadata,
-                        keep_target_xattrs=preserve_metadata,
-                        raise_error=True,
-                    )
+                    tmp_stat = os.lstat(tmp_fname)
+                    if can_atomic_replace and verified_replace_st is not None:
+                        try:
+                            cur_rep_st = os.lstat(event.local_path)
+                            if (
+                                cur_rep_st.st_dev,
+                                cur_rep_st.st_ino,
+                                cur_rep_st.st_size,
+                                cur_rep_st.st_mtime_ns,
+                                cur_rep_st.st_ctime_ns,
+                            ) != (
+                                verified_replace_st.st_dev,
+                                verified_replace_st.st_ino,
+                                verified_replace_st.st_size,
+                                verified_replace_st.st_mtime_ns,
+                                verified_replace_st.st_ctime_ns,
+                            ):
+                                can_atomic_replace = False
+                        except OSError:
+                            can_atomic_replace = False
+                    if can_atomic_replace:
+                        # Atomic replace eliminates any ENOENT window for live readers.
+                        try:
+                            move(
+                                tmp_fname,
+                                event.local_path,
+                                raise_error=True,
+                                overwrite=True,
+                            )
+                        except OSError as mv_err:
+                            if mv_err.errno == errno.EXDEV:
+                                sibling_tmp = osp.join(
+                                    osp.dirname(event.local_path),
+                                    f".maestral.tmp.{uuid.uuid4().hex}",
+                                )
+                                try:
+                                    shutil.copy2(tmp_fname, sibling_tmp)
+                                    tmp_stat = os.lstat(sibling_tmp)
+                                    # Re-verify target directly against disk bytes right
+                                    # after cross-FS copy so edits during copy2 are preserved.
+                                    ex_verified_st = (
+                                        self._verify_local_file_stat_matches_index(
+                                            event.local_path, old_entry
+                                        )
+                                        if exists(event.local_path)
+                                        else None
+                                    )
+                                    ex_still_matches = False
+                                    if ex_verified_st is not None:
+                                        try:
+                                            cur_ex_st = os.lstat(event.local_path)
+                                            ex_still_matches = (
+                                                cur_ex_st.st_dev,
+                                                cur_ex_st.st_ino,
+                                                cur_ex_st.st_size,
+                                                cur_ex_st.st_mtime_ns,
+                                                cur_ex_st.st_ctime_ns,
+                                            ) == (
+                                                ex_verified_st.st_dev,
+                                                ex_verified_st.st_ino,
+                                                ex_verified_st.st_size,
+                                                ex_verified_st.st_mtime_ns,
+                                                ex_verified_st.st_ctime_ns,
+                                            )
+                                        except OSError:
+                                            ex_still_matches = False
+                                    if not ex_still_matches and exists(event.local_path):
+                                        cc_local_path = self._move_to_conflict_copy(
+                                            event.local_path,
+                                            event.local_path,
+                                            event.change_dbid,
+                                            dbx_path=event.dbx_path,
+                                        )
+                                        self.rescan(cc_local_path)
+                                        status = SyncStatus.Conflict
+                                        for _ex_attempt in range(5):
+                                            try:
+                                                rename_noreplace(
+                                                    sibling_tmp, event.local_path
+                                                )
+                                                break
+                                            except FileExistsError:
+                                                cc2 = self._move_to_conflict_copy(
+                                                    event.local_path,
+                                                    event.local_path,
+                                                    event.change_dbid,
+                                                    dbx_path=event.dbx_path,
+                                                )
+                                                self.rescan(cc2)
+                                                status = SyncStatus.Conflict
+                                                if _ex_attempt == 4:
+                                                    raise
+                                    else:
+                                        os.replace(sibling_tmp, event.local_path)
+                                    os.unlink(tmp_fname)
+                                finally:
+                                    if exists(sibling_tmp):
+                                        try:
+                                            os.unlink(sibling_tmp)
+                                        except OSError:
+                                            pass
+                            else:
+                                raise
+                    else:
+                        installed = False
+                        for _install_attempt in range(5):
+                            try:
+                                move(
+                                    tmp_fname,
+                                    event.local_path,
+                                    raise_error=True,
+                                    overwrite=False,
+                                )
+                                installed = True
+                                break
+                            except FileExistsError:
+                                cc_local_path = self._move_to_conflict_copy(
+                                    event.local_path,
+                                    event.local_path,
+                                    event.change_dbid,
+                                    dbx_path=event.dbx_path,
+                                )
+                                self.rescan(cc_local_path)
+                                status = SyncStatus.Conflict
+                                if _install_attempt == 4:
+                                    raise
+                            except OSError as rn_err:
+                                if rn_err.errno == errno.EXDEV:
+                                    sibling_tmp = osp.join(
+                                        osp.dirname(event.local_path),
+                                        f".maestral.tmp.{uuid.uuid4().hex}",
+                                    )
+                                    collided = False
+                                    try:
+                                        shutil.copy2(tmp_fname, sibling_tmp)
+                                        sibling_stat = os.lstat(sibling_tmp)
+                                        rename_noreplace(sibling_tmp, event.local_path)
+                                        tmp_stat = sibling_stat
+                                        os.unlink(tmp_fname)
+                                        installed = True
+                                        break
+                                    except FileExistsError:
+                                        collided = True
+                                        try:
+                                            os.unlink(sibling_tmp)
+                                        except OSError:
+                                            pass
+                                    finally:
+                                        if exists(sibling_tmp):
+                                            try:
+                                                os.unlink(sibling_tmp)
+                                            except OSError:
+                                                pass
+                                    if collided:
+                                        cc_local_path = self._move_to_conflict_copy(
+                                            event.local_path,
+                                            event.local_path,
+                                            event.change_dbid,
+                                            dbx_path=event.dbx_path,
+                                        )
+                                        self.rescan(cc_local_path)
+                                        status = SyncStatus.Conflict
+                                        if _install_attempt == 4:
+                                            raise FileExistsError(
+                                                errno.EEXIST,
+                                                os.strerror(errno.EEXIST),
+                                                event.local_path,
+                                            )
+                                        continue
+                                raise
+                        if not installed:
+                            raise FileExistsError(
+                                errno.EEXIST,
+                                os.strerror(errno.EEXIST),
+                                event.local_path,
+                            )
+
+                    dest_stat = os.lstat(event.local_path)
+
+            identity_matches = (
+                dest_stat.st_dev == tmp_stat.st_dev
+                and dest_stat.st_ino == tmp_stat.st_ino
+                and dest_stat.st_size == tmp_stat.st_size
+                and dest_stat.st_mtime_ns == tmp_stat.st_mtime_ns
+            )
+            if identity_matches and event.content_hash is not None:
+                # Verify installed bytes still match the downloaded content hash
+                # to catch same-size in-place edits with restored mtime even when
+                # they occur within the same kernel timestamp tick.
+                verified_hash, verified_st = content_hash_with_stat(event.local_path)
+                if (
+                    verified_hash == event.content_hash
+                    and verified_st is not None
+                    and verified_st.st_dev == tmp_stat.st_dev
+                    and verified_st.st_ino == tmp_stat.st_ino
+                ):
+                    dest_stat = verified_st
+                else:
+                    identity_matches = False
+            if identity_matches:
+                self.update_index_from_sync_event(event)
+                self._save_local_hash(
+                    dest_stat.st_ino,
+                    event.local_path,
+                    event.content_hash,
+                    dest_stat.st_mtime,
+                    device=dest_stat.st_dev,
+                    size=dest_stat.st_size,
+                    mtime_ns=dest_stat.st_mtime_ns,
+                    ctime_ns=dest_stat.st_ctime_ns,
+                )
+            else:
+                # A local process replaced or modified the file immediately after
+                # installation; never attribute the remote hash to the new file.
+                self._logger.debug(
+                    'Local file "%s" changed during download installation; rescanning',
+                    event.local_path,
+                )
+                self._save_local_hash(dest_stat.st_ino, event.local_path, None, None)
+                self._save_local_hash(tmp_stat.st_ino, event.local_path, None, None)
+                self._pending_uploads.add(event.dbx_path_lower)
+                self.update_index_from_sync_event(event)
+                with self._database_access():
+                    entry = self.get_index_entry(event.dbx_path_lower)
+                    if entry is not None:
+                        entry.last_sync = (
+                            min(tmp_stat.st_ctime, dest_stat.st_ctime) - 1.0
+                        )
+                        self._index_table.update(entry)
+                self.rescan(event.local_path)
+
+            self._logger.debug('Created local file "%s"', event.dbx_path)
+            return status
 
         self.update_index_from_sync_event(event)
         self._save_local_hash(
-            stat.st_ino, event.local_path, event.content_hash, stat.st_mtime
+            stat.st_ino,
+            event.local_path,
+            event.content_hash,
+            stat.st_mtime,
+            device=stat.st_dev,
+            size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            ctime_ns=stat.st_ctime_ns,
         )
-
         self._logger.debug('Created local file "%s"', event.dbx_path)
-
         return status
 
     def _on_remote_folder(self, event: SyncEvent) -> SyncStatus:
@@ -3739,10 +6972,6 @@ class SyncEngine:
         """
         self._apply_case_change(event)
 
-        # Store the new entry at the given path in your local state. If the required
-        # parent folders don’t exist yet, create them. If there’s already something else
-        # at the given path, replace it but leave the children as they are.
-
         conflict_check = self._check_download_conflict(event)
 
         if conflict_check is Conflict.Identical:
@@ -3752,12 +6981,12 @@ class SyncEngine:
             return SyncStatus.Skipped
 
         if conflict_check == Conflict.Conflict:
-            cc_local_path = self._local_cc_filename(event.local_path, event.change_dbid)
-            event_cls = DirMovedEvent if isdir(event.local_path) else FileMovedEvent
-            with self.fs_events.ignore(event_cls(event.local_path, cc_local_path)):
-                with convert_api_errors():
-                    move(event.local_path, cc_local_path, raise_error=True)
-
+            cc_local_path = self._move_to_conflict_copy(
+                event.local_path,
+                event.local_path,
+                event.change_dbid,
+                dbx_path=event.dbx_path,
+            )
             self._logger.debug(
                 'Download conflict: renamed "%s" to "%s"',
                 event.local_path,
@@ -3768,47 +6997,68 @@ class SyncEngine:
         else:
             status = SyncStatus.Done
 
-        # Ensure that parent folders are synced.
         self._ensure_parent(event)
 
-        if isfile(event.local_path):
-            with self.fs_events.ignore(
-                FileModifiedEvent(event.local_path),  # May be emitted on macOS.
-                FileDeletedEvent(event.local_path),
-            ):
-                delete(
-                    event.local_path, force_case_sensitive=not self.is_fs_case_sensitive
+        if isfile(event.local_path) or osp.islink(event.local_path):
+            old_entry = self.get_index_entry(event.dbx_path_lower)
+            with self.fs_events.ignore(FileDeletedEvent(event.local_path)):
+                removed = self._verify_and_unlink_indexed_file(
+                    event.local_path, old_entry
                 )
+            if not removed and exists(event.local_path):
+                cc_local_path = self._move_to_conflict_copy(
+                    event.local_path,
+                    event.local_path,
+                    event.change_dbid,
+                    dbx_path=event.dbx_path,
+                )
+                self.rescan(cc_local_path)
+                status = SyncStatus.Conflict
 
-        try:
-            with self.fs_events.ignore(
-                DirCreatedEvent(event.local_path), recursive=False
-            ):
-                os.mkdir(event.local_path)
-        except FileExistsError:
-            status = SyncStatus.Skipped
-        except OSError as err:
-            self.ensure_dropbox_folder_present()
-            raise os_to_maestral_error(err, dbx_path=event.dbx_path)
+        for _mkdir_attempt in range(5):
+            try:
+                with self.fs_events.ignore(
+                    DirCreatedEvent(event.local_path), recursive=False
+                ):
+                    os.mkdir(event.local_path)
+                break
+            except FileExistsError:
+                if isdir(event.local_path):
+                    status = SyncStatus.Skipped
+                    break
+                cc_local_path = self._move_to_conflict_copy(
+                    event.local_path,
+                    event.local_path,
+                    event.change_dbid,
+                    dbx_path=event.dbx_path,
+                )
+                self.rescan(cc_local_path)
+                status = SyncStatus.Conflict
+                if _mkdir_attempt == 4:
+                    raise os_to_maestral_error(
+                        FileExistsError(
+                            errno.EEXIST, os.strerror(errno.EEXIST), event.local_path
+                        ),
+                        dbx_path=event.dbx_path,
+                    )
+            except OSError as err:
+                self.ensure_dropbox_folder_present()
+                raise os_to_maestral_error(err, dbx_path=event.dbx_path)
 
         self.update_index_from_sync_event(event)
-
         self._logger.debug('Created local folder "%s"', event.dbx_path)
-
         return status
 
     def _on_remote_deleted(self, event: SyncEvent) -> SyncStatus:
         """
         Applies a remote deletion locally.
 
-        :param event: Dropbox deleted metadata.
-        :returns: SyncEvent corresponding to local deletion or None if no local changes
-            are made.
+        Preserves local files/directories on conflicts, unresolved upload errors,
+        modifications, case/Unicode ambiguity, or active open writers (best-effort
+        Linux ``F_SETLEASE`` probe), while unlinking verified unmodified files
+        cleanly on both Linux and macOS with zero cache retention leak.
         """
         self._apply_case_change(event)
-
-        # If your local state has something at the given path, remove it and all its
-        # children. If there’s nothing at the given path, ignore this entry.
 
         conflict_check = self._check_download_conflict(event)
 
@@ -3817,23 +7067,62 @@ class SyncEngine:
             return SyncStatus.Skipped
         elif conflict_check is Conflict.LocalNewerOrIdentical:
             return SyncStatus.Skipped
-
-        event_cls = DirDeletedEvent if isdir(event.local_path) else FileDeletedEvent
-        with self.fs_events.ignore(event_cls(event.local_path)):
-            exc = delete(
-                event.local_path, force_case_sensitive=not self.is_fs_case_sensitive
+        elif conflict_check is Conflict.Conflict:
+            # Preserve local file or non-empty directory that has an unresolved upload
+            # failure or unsynced conflict; drop only the stale remote index entry so
+            # upload reconciliation can re-sync it safely.
+            self._logger.debug(
+                'Preserving local item "%s" on remote deletion due to conflict',
+                event.local_path,
             )
+            self.remove_node_from_index(event.dbx_path_lower)
+            return SyncStatus.Conflict
 
-        if not exc:
-            self.update_index_from_sync_event(event)
-            self._logger.debug('Deleted local item "%s"', event.local_path)
-            return SyncStatus.Done
-        elif isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        try:
+            st = os.lstat(event.local_path)
+        except (FileNotFoundError, NotADirectoryError):
             self.update_index_from_sync_event(event)
             self._logger.debug('Deletion failed: "%s" not found', event.dbx_path)
             return SyncStatus.Skipped
-        else:
-            raise os_to_maestral_error(exc, dbx_path=event.dbx_path)
+        except OSError as err:
+            raise os_to_maestral_error(err, dbx_path=event.dbx_path)
+
+        if not self.is_fs_case_sensitive:
+            try:
+                actual_cased = to_existing_unnormalized_path(event.local_path)
+            except (FileNotFoundError, NotADirectoryError):
+                self.update_index_from_sync_event(event)
+                return SyncStatus.Skipped
+            if actual_cased != event.local_path:
+                self.update_index_from_sync_event(event)
+                return SyncStatus.Skipped
+
+        is_target_dir = S_ISDIR(st.st_mode)
+        ev_cls = DirDeletedEvent if is_target_dir else FileDeletedEvent
+
+        with convert_api_errors(dbx_path=event.dbx_path, local_path=event.local_path):
+            with self.fs_events.ignore(ev_cls(event.local_path)):
+                if is_target_dir:
+                    removed = self._delete_verified_team_entry(event.local_path)
+                else:
+                    index_entry = self.get_index_entry(event.dbx_path_lower)
+                    removed = self._verify_and_unlink_indexed_file(
+                        event.local_path, index_entry
+                    )
+
+        if not removed and exists(event.local_path):
+            # A child or file was modified, unindexed, or held open for writing:
+            # keep it in place, drop stale index entry, and rescan so it uploads.
+            self.remove_node_from_index(event.dbx_path_lower)
+            self.rescan(event.local_path)
+            self._logger.debug(
+                'Preserved local item "%s" during remote deletion', event.local_path
+            )
+            return SyncStatus.Conflict
+
+        self.update_index_from_sync_event(event)
+        self._logger.debug('Deleted local item "%s"', event.dbx_path)
+        return SyncStatus.Done
 
     def _apply_case_change(self, event: SyncEvent) -> None:
         """
@@ -3849,10 +7138,72 @@ class SyncEngine:
 
         if entry and entry.dbx_path_cased != event.dbx_path:
             local_path_old = self.to_local_path_from_cased(entry.dbx_path_cased)
+            if not exists(local_path_old):
+                return
+
+            # On case-sensitive filesystems, if a distinct local file/folder already
+            # occupies event.local_path, preserve it as a conflicted copy before
+            # renaming so os.rename() cannot silently overwrite unsynced work.
+            def _is_same_target() -> bool:
+                try:
+                    st_old = os.lstat(local_path_old)
+                    st_dest = os.lstat(event.local_path)
+                    return (
+                        st_old.st_dev == st_dest.st_dev
+                        and st_old.st_ino == st_dest.st_ino
+                    )
+                except OSError:
+                    return False
 
             event_cls = DirMovedEvent if isdir(local_path_old) else FileMovedEvent
-            with self.fs_events.ignore(event_cls(local_path_old, event.local_path)):
-                move(local_path_old, event.local_path)
+            if self.is_fs_case_sensitive:
+                for _attempt in range(5):
+                    if exists(event.local_path) and not _is_same_target():
+                        cc_local_path = self._move_to_conflict_copy(
+                            event.local_path,
+                            event.local_path,
+                            event.change_dbid,
+                            dbx_path=event.dbx_path,
+                        )
+                        self._logger.debug(
+                            'Case-change conflict: preserved "%s" as "%s"',
+                            event.local_path,
+                            cc_local_path,
+                        )
+                        self.rescan(cc_local_path)
+                    with self.fs_events.ignore(
+                        event_cls(local_path_old, event.local_path)
+                    ):
+                        err = move(
+                            local_path_old,
+                            event.local_path,
+                            raise_error=False,
+                            overwrite=False,
+                        )
+                    if err is None:
+                        break
+                    if isinstance(err, FileExistsError) and _attempt < 4:
+                        continue
+                    raise os_to_maestral_error(
+                        err, dbx_path=event.dbx_path, local_path=event.local_path
+                    )
+            else:
+                with self.fs_events.ignore(
+                    event_cls(local_path_old, event.local_path)
+                ):
+                    err = move(local_path_old, event.local_path, raise_error=False)
+                if err is not None:
+                    raise os_to_maestral_error(
+                        err, dbx_path=event.dbx_path, local_path=event.local_path
+                    )
+
+            if not exists(event.local_path):
+                raise SyncError(
+                    "Could not apply case change",
+                    f'Failed to rename "{local_path_old}" to "{event.local_path}".',
+                    dbx_path=event.dbx_path,
+                    local_path=event.local_path,
+                )
 
             with self._database_access():
                 entry.dbx_path_cased = event.dbx_path
@@ -3931,13 +7282,19 @@ class SyncEngine:
             for entry in it:
                 try:
                     st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                        continue
+                    raise
                 if not is_supported_item_mode(st.st_mode):
                     continue
                 if self._ignore_symlinks and S_ISLNK(st.st_mode):
                     continue
                 dbx_path = self.to_dbx_path(entry.path)
+                if self.is_pending_excluded_deletion(normalize(dbx_path)):
+                    # Prune pending excluded directories BEFORE walk() descends into
+                    # them so unreadable surviving directories never abort startup.
+                    continue
                 if not self.is_excluded(entry.path) and not self._is_mignore_path(
                     dbx_path, S_ISDIR(st.st_mode)
                 ):
@@ -3956,7 +7313,8 @@ def do_parallel(
     on_progress: Callable[[int, int], Any] | None = None,
 ) -> Iterable[T]:
     """
-    Similar to ``ThreadPoolExecutor.map()`` but yields results as they become available.
+    Similar to ``ThreadPoolExecutor.map()`` but yields results as they become available
+    while bounding the number of in-flight futures to limit peak memory usage.
 
     :param func: A callable that will take as many arguments as there are passed iterables.
     :param iterables: Arguments to pass to ``func``. All iterables must have the same size.
@@ -3964,20 +7322,41 @@ def do_parallel(
     :param on_progress: Callback when each task is completed. Takes the number of
         completed items and the total number of items as arguments.
     """
+    total = len(iterables[0]) if iterables else 0
+    if total == 0:
+        return
+
+    max_in_flight = max(NUM_THREADS * 4, 16)
+    args_iter = iter(zip(*iterables))
+
     with ThreadPoolExecutor(
         max_workers=NUM_THREADS, thread_name_prefix=thread_name_prefix
     ) as thread_pool_executor:
-        futures = [
-            thread_pool_executor.submit(func, *args)  # type:ignore[call-arg]
-            for args in zip(*iterables)
-        ]
+        pending: set[Future[T]] = set()
+        for _ in range(min(max_in_flight, total)):
+            pending.add(thread_pool_executor.submit(func, *next(args_iter)))  # type:ignore[call-arg]
 
         n_done = 0
-        for future in as_completed(futures):
-            n_done += 1
-            if on_progress:
-                on_progress(n_done, len(iterables[0]))
-            yield future.result()
+        try:
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    result = future.result()
+                    try:
+                        next_args = next(args_iter)
+                    except StopIteration:
+                        pass
+                    else:
+                        pending.add(
+                            thread_pool_executor.submit(func, *next_args)  # type:ignore[call-arg]
+                        )
+                    n_done += 1
+                    if on_progress:
+                        on_progress(n_done, total)
+                    yield result
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def is_moved(event: FileSystemEvent) -> TypeGuard[FileMovedEvent | DirMovedEvent]:
@@ -4014,8 +7393,8 @@ def split_moved_event(
     :param event: Original event.
     :returns: Tuple of deleted and created events.
     """
-    created_event_cls: Type[FileSystemEvent]
-    deleted_event_cls: Type[FileSystemEvent]
+    created_event_cls: type[FileSystemEvent]
+    deleted_event_cls: type[FileSystemEvent]
     if event.is_directory:
         created_event_cls = DirCreatedEvent
         deleted_event_cls = DirDeletedEvent

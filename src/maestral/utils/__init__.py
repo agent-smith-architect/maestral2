@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 from types import TracebackType
-from typing import Iterable, Iterator, Optional, Tuple, Type, TypeVar
+from typing import TypeVar
+from collections.abc import Iterable, Iterator
 
 from packaging.version import Version
 
@@ -12,7 +13,7 @@ from .path import normalize
 
 _N = TypeVar("_N", float, int)
 _T = TypeVar("_T")
-_ExecInfoType = Tuple[Type[BaseException], BaseException, Optional[TracebackType]]
+_ExecInfoType = tuple[type[BaseException], BaseException, TracebackType | None]
 
 
 def natural_size(num: float, unit: str = "B", sep: bool = True) -> str:
@@ -71,7 +72,7 @@ def clamp(n: _N, minn: _N, maxn: _N) -> _N:
         return n
 
 
-def get_newer_version(version: str, releases: Iterable[str]) -> Optional[str]:
+def get_newer_version(version: str, releases: Iterable[str]) -> str | None:
     """
     Checks a given release version against a version list of releases to see if an
     update is available. Only offers newer versions if they are not a prerelease.

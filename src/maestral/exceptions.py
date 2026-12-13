@@ -175,6 +175,27 @@ class OutOfMemoryError(MaestralApiError):
 class DatabaseError(MaestralApiError):
     """Raised when reading or writing to the database fails."""
 
+    def __init__(
+        self,
+        title: str,
+        message: str = "",
+        dbx_path: str | None = None,
+        dbx_path_from: str | None = None,
+        local_path: str | None = None,
+        local_path_from: str | None = None,
+        *,
+        sqlite_errorcode: int | None = None,
+    ) -> None:
+        super().__init__(
+            title=title,
+            message=message,
+            dbx_path=dbx_path,
+            dbx_path_from=dbx_path_from,
+            local_path=local_path,
+            local_path_from=local_path_from,
+        )
+        self.sqlite_errorcode = sqlite_errorcode
+
 
 class DropboxAuthError(MaestralApiError):
     """Raised when authentication fails."""

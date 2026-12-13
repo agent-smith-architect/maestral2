@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable
 
 import click
 from rich.console import Console, ConsoleOptions, RenderResult

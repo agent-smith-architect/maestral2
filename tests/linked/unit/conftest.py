@@ -10,11 +10,14 @@ from maestral.exceptions import DropboxAuthError, NotFoundError
 from maestral.keyring import CredentialStorage
 from maestral.main import Maestral
 
+from ..conftest import require_verified_test_account
+
 fsevents_logger = logging.getLogger("fsevents")
 fsevents_logger.setLevel(logging.DEBUG)
 
 
 def clean_dropbox_dir(c: DropboxClient, lock_path: str):
+    require_verified_test_account(c)
     for link in c.list_shared_links():
         c.revoke_shared_link(link.url)
 

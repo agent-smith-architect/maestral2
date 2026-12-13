@@ -1,6 +1,6 @@
 package:
   name: maestral2
-  version: 2.2.1
+  version: 2.3.0
 source:
   path: ../..
 build:
@@ -29,9 +29,7 @@ requirements:
     - requests >=2.16.2
     - rich
     - rubicon-objc >=0.4.1
-    - setuptools
     - survey >=4.0
-    - typing_extensions
     - watchdog >=2.0.1
     - xattr
 about:

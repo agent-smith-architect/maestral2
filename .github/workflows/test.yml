@@ -8,12 +8,16 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'macos/menubar/**'
+      - 'packaging/**'
       - 'pyproject.toml'
       - '.github/workflows/test.yml'
   pull_request:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'macos/menubar/**'
+      - 'packaging/**'
       - 'pyproject.toml'
       - '.github/workflows/test.yml'
   workflow_dispatch:
@@ -50,6 +54,11 @@ jobs:
         run: |
           python -m pytest -W default --cov=maestral --cov-report=xml tests/offline
 
+      - name: Compile macOS menu bar companion
+        if: matrix.platform == 'macos-latest' && matrix.python-version == '3.15'
+        run: |
+          xcrun swiftc -O macos/menubar/main.swift -o /tmp/Maestral2
+
   linked-unit-tests:
     name: Linked unit tests
     needs: offline-tests
@@ -61,9 +70,11 @@ jobs:
         include:
           - platform: ubuntu-latest
             token: DROPBOX_REFRESH_TOKEN_1
+            account_id: DROPBOX_TEST_ACCOUNT_ID_1
 
           - platform: macos-latest
             token: DROPBOX_REFRESH_TOKEN_2
+            account_id: DROPBOX_TEST_ACCOUNT_ID_2
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -91,6 +102,9 @@ jobs:
           echo "DROPBOX_ACCESS_TOKEN=$token" >> "$GITHUB_ENV"
 
       - name: Test with pytest
+        env:
+          MAESTRAL_LINKED_TEST_ALLOW_DESTRUCTIVE: "1"
+          MAESTRAL_LINKED_TEST_ACCOUNT_ID: ${{ secrets[matrix.account_id] }}
         run: |
           python -m pytest -v --cov=maestral --cov-report=xml tests/linked/unit
 
@@ -106,10 +120,12 @@ jobs:
           - observer: inotify
             platform: ubuntu-latest
             token: DROPBOX_REFRESH_TOKEN_1
+            account_id: DROPBOX_TEST_ACCOUNT_ID_1
 
           - observer: fsevents
             platform: macos-latest
             token: DROPBOX_REFRESH_TOKEN_2
+            account_id: DROPBOX_TEST_ACCOUNT_ID_2
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -137,5 +153,8 @@ jobs:
           echo "DROPBOX_ACCESS_TOKEN=$token" >> "$GITHUB_ENV"
 
       - name: Test with pytest
+        env:
+          MAESTRAL_LINKED_TEST_ALLOW_DESTRUCTIVE: "1"
+          MAESTRAL_LINKED_TEST_ACCOUNT_ID: ${{ secrets[matrix.account_id] }}
         run: |
           python -m pytest --verbose --cov=maestral --cov-report=xml tests/linked/integration --fs-observer ${{ matrix.observer }}

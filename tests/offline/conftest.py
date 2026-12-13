@@ -7,6 +7,7 @@ from keyrings.alt.file import PlaintextKeyring
 
 from maestral.client import DropboxClient
 from maestral.config import list_configs, remove_configuration
+from maestral.config.main import clear_config_registries
 from maestral.daemon import Stop, stop_maestral_daemon_process
 from maestral.fsevents import Observer
 from maestral.keyring import CredentialStorage
@@ -17,10 +18,46 @@ from maestral.utils.path import delete
 
 
 @pytest.fixture(autouse=True)
-def isolated_keyring(tmp_path, monkeypatch):
-    """Keep synthetic tokens out of the user's login keychain and other OS stores."""
-    monkeypatch.setattr(PlaintextKeyring, "file_path", str(tmp_path / "test-keyring.cfg"))
+def isolated_env(tmp_path_factory, monkeypatch):
+    """
+    Isolate all Maestral config, data, cache, runtime, home, and keyring storage
+    from the user's real environment for every offline test without polluting the
+    test function's own ``tmp_path``.
+    """
+    base = tmp_path_factory.mktemp("maestral-env")
+    home_dir = base / "home"
+    config_dir = base / "config"
+    data_dir = base / "data"
+    cache_dir = base / "cache"
+    runtime_dir = base / "runtime"
+    cwd_dir = base / "cwd"
+    for d in (home_dir, config_dir, data_dir, cache_dir, runtime_dir, cwd_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+
+    # Resolve any relative PYTHONPATH entries (such as "src") to absolute paths
+    # before chdir so detached daemon subprocesses still import the checkout under test.
+    pythonpath = os.environ.get("PYTHONPATH")
+    if pythonpath:
+        abs_entries = [
+            os.path.abspath(p) if p else p for p in pythonpath.split(os.pathsep)
+        ]
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(abs_entries))
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_dir))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    monkeypatch.setattr(PlaintextKeyring, "file_path", str(base / "test-keyring.cfg"))
     monkeypatch.setattr("keyring.backend.get_all_keyring", lambda: [PlaintextKeyring()])
+    monkeypatch.setenv("MAESTRAL_ALLOW_PLAINTEXT_KEYRING", "1")
+
+    clear_config_registries()
+    yield
+    clear_config_registries()
 
 
 @pytest.fixture

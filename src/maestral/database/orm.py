@@ -9,14 +9,15 @@ memory is constrained.
 
 from __future__ import annotations
 
-from typing import Any, Generator, Generic, Optional, TypeVar, Union, cast, overload
+from collections.abc import Generator
+from typing import Any, Generic, TypeVar, cast, overload
 from weakref import WeakValueDictionary
 
 from .core import Database
 from .query import Query
 from .types import SqlEnum, SqlType
 
-SQLSafeType = Union[str, int, float, None]
+SQLSafeType = str | int | float | None
 T = TypeVar("T")
 ST = TypeVar("ST")
 M = TypeVar("M", bound="Model")
@@ -91,7 +92,7 @@ class Column(Generic[T, ST]):
         else:
             res = getattr(obj, self.private_name, self.default)
 
-        return cast(Optional[T], res)
+        return cast(T | None, res)
 
     def __set__(self, obj: Any, value: T) -> None:
         setattr(obj, self.private_name, value)
@@ -220,6 +221,7 @@ class Manager(Generic[M]):
         self.pk_column = next(col for col in model.__columns__ if col.primary_key)
 
         self._cache: WeakValueDictionary[SQLSafeType, M] = WeakValueDictionary()
+        self.db.register_rollback_callback(self.clear_cache)
 
         # Precompute often-used SQL query strings.
         self._columns = model.__columns__
@@ -243,19 +245,19 @@ class Manager(Generic[M]):
         self.create_table_if_not_exists()
 
     def create_table_if_not_exists(self) -> None:
-        """Creates the table as defined by the model."""
+        """Creates the table as defined by the model without implicit commits."""
         column_defs = [col.render_column() for col in self.model.__columns__]
         column_defs_str = ", ".join(column_defs)
         sql = f"CREATE TABLE IF NOT EXISTS {self.table_name} ({column_defs_str});"
 
-        self.db.executescript(sql)
+        self.db.execute(sql)
 
         for column in self.model.__columns__:
             if column.index:
                 table_name_stripped = self.table_name.strip("'\"")
                 idx_name = f"idx_{table_name_stripped}_{column.name}"
                 sql = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {self.table_name} ({column.name});"
-                self.db.executescript(sql)
+                self.db.execute(sql)
 
         self._did_create_table = True
 
@@ -314,20 +316,25 @@ class Manager(Generic[M]):
         except KeyError:
             pass
 
+    def _in_transaction(self) -> bool:
+        return self.db._tx_depth > 0 or self.db.connection.in_transaction
+
     def get(self, primary_key: Any) -> M | None:
         """
         Gets a model object from database by its primary key. This will return a cached
-        value if available and None if no row with the primary key exists.
+        value if available outside an active transaction and None if no row exists.
 
         :param primary_key: Primary key for row.
         :returns: Model object representing the row.
         """
+        self.db.check_transaction_state()
         pk_sql = self.pk_column.py_to_sql(primary_key)
 
-        try:
-            return self._cache[pk_sql]
-        except KeyError:
-            pass
+        if not self._in_transaction():
+            try:
+                return self._cache[pk_sql]
+            except KeyError:
+                pass
 
         sql = f"SELECT * FROM {self.table_name} WHERE {self.pk_column.name} = ?"
         result = self.db.execute(sql, pk_sql)
@@ -377,7 +384,10 @@ class Manager(Generic[M]):
             pk_py = self.pk_column.sql_to_py(pk_sql)
             setattr(obj, self.pk_column.name, pk_py)
 
-        self._cache[pk_sql] = obj
+        if self._in_transaction():
+            self._cache.pop(pk_sql, None)
+        else:
+            self._cache[pk_sql] = obj
 
         return obj
 
@@ -395,6 +405,10 @@ class Manager(Generic[M]):
         if self.has(pk_sql):
             sql_vals = (col.py_to_sql(getattr(obj, col.name)) for col in self._columns)
             self.db.execute(self._sql_update_template, *(list(sql_vals) + [pk_sql]))
+            if self._in_transaction():
+                self._cache.pop(pk_sql, None)
+            else:
+                self._cache[pk_sql] = obj
         else:
             self.save(obj)
 
@@ -405,10 +419,9 @@ class Manager(Generic[M]):
         return cast(int, counts[0])
 
     def clear(self) -> None:
-        """Delete all rows from table."""
-        self.db.execute(f"DROP TABLE {self.table_name}")
+        """Delete all rows from table atomically within any active transaction."""
+        self.db.execute(f"DELETE FROM {self.table_name}")
         self.clear_cache()
-        self.create_table_if_not_exists()
 
     def _get_primary_key(self, obj: M) -> SQLSafeType:
         """
@@ -434,8 +447,9 @@ class Manager(Generic[M]):
 
         obj = self.model(**kwargs)
 
-        pk_sql = self._get_primary_key(obj)
-        self._cache[pk_sql] = obj
+        if not self._in_transaction():
+            pk_sql = self._get_primary_key(obj)
+            self._cache[pk_sql] = obj
 
         return obj
 

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import functools
 import sys
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 import click
-from typing_extensions import ParamSpec
 
 from ..constants import DEFAULT_CONFIG_NAME
 from .core import ConfigName

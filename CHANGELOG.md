@@ -1,3 +1,41 @@
+## v2.3.0
+
+#### Data Safety & Sync Reliability:
+* Stream-verify Dropbox content hashes on every downloaded file before installing it,
+  and verify installed bytes atomically without exposing an `ENOENT` window on normal
+  in-place file updates.
+* Harden selective-sync exclusions and partial inclusions with atomic pre-commit
+  validation, ambiguity rejection for case/Unicode duplicates, resumable staged cleanup,
+  protected local sibling preservation across conflict copies/autorenaming/remote
+  deletions, and skipping special files (sockets, FIFOs, devices).
+* Harden `move_dropbox_directory()` with pre-move validation, cross-filesystem copy
+  verification, special-file skipping, and a persistent relocation journal that recovers
+  cleanly across interrupted moves and blocks unintended remote deletions.
+* Harden team/personal path-root migrations with non-overwriting backup moves, exact
+  case matching on case-sensitive filesystems, pre-migration exclusion cleanup, and
+  preservation of protected local exclusions.
+* Use best-effort Linux `F_SETLEASE` writer probes (preserving files with active open
+  writers without blocking macOS or foreign-owned Linux files) and bypass cached hashes
+  during destructive delete/replace verification.
+* Upgrade `hash_cache` with full inode identity (`device`, `size`, `mtime_ns`,
+  `ctime_ns`) and bulk-loaded startup scan lookup to catch restored-mtime and
+  in-place replacement edits while avoiding full-disk re-hashing on upgrade.
+* Harden `sync_errors` storage for non-UTF-8 paths and per-direction error keys, and
+  ensure SQLite rollback/savepoint safety across ORM cache invalidation.
+
+#### Security & Runtime Hardening:
+* Restrict Pyro5 RPC exposure to an explicit public allowlist facade, enforce private
+  `0700` app/runtime directories (stripping inherited setgid bits) and `0600` IPC
+  sockets, and use atomic/fsynced config and state writes with hardened permissions.
+* Fix credential-read error handling during linking, atomic non-overwriting
+  `rename_noreplace()` with collision-resistant fallback, and proper `os.scandir()`
+  handle cleanup in `walk()`.
+
+#### Modernization & Packaging:
+* Modernize typing, packaging, and CI workflows for Python 3.14 and 3.15 across Linux
+  and macOS, fix minor CLI/daemon/menubar edge cases, and add an extensive offline
+  safety-hardening regression test suite.
+
 ## v2.2.1
 
 * The native macOS menu reads cached sync status without accessing Keychain. It

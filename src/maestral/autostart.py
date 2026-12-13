@@ -45,6 +45,23 @@ class SupportedImplementations(Enum):
     xdg_desktop = "xdg_desktop"
 
 
+def _systemd_quote_arg(arg: str, *, allow_specifiers: bool = False) -> str:
+    """Quotes an argument for systemd ExecStart/ExecStop directives."""
+    escaped = arg if allow_specifiers else arg.replace("%", "%%")
+    if not escaped or any(ch.isspace() or ch in "\"'\\;" for ch in escaped):
+        escaped = escaped.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return escaped
+
+
+def _format_systemd_command(args: list[str], *, specifier_indices: set[int] | None = None) -> str:
+    spec_idx = specifier_indices or set()
+    return " ".join(
+        _systemd_quote_arg(arg, allow_specifiers=(i in spec_idx))
+        for i, arg in enumerate(args)
+    )
+
+
 def _write_file_atomic(destination: str, data: bytes) -> None:
     """Atomically writes ``data`` to ``destination`` via a sibling temp file."""
     parent = osp.dirname(destination) or "."
@@ -141,12 +158,19 @@ class AutoStartSystemd(AutoStartBase):
 
     def enable(self) -> None:
         self._write_unit_file()
-        subprocess.run(
+        reload_res = subprocess.run(
             ["systemctl", "--user", "daemon-reload"],
             check=False,
             capture_output=True,
             text=True,
         )
+        if reload_res.returncode != 0:
+            detail = (
+                (reload_res.stderr or reload_res.stdout or "").strip()
+                or f"exit {reload_res.returncode}"
+            )
+            raise MaestralApiError("Could not reload systemd user daemon", detail)
+
         res = subprocess.run(
             ["systemctl", "--user", "enable", self.service_name],
             check=False,
@@ -419,16 +443,22 @@ class AutoStart:
 
             self._impl = AutoStartSystemd(
                 service_name=f"maestral-daemon@{orig_config_name}.service",
-                start_cmd=" ".join(start_cmd),
+                start_cmd=_format_systemd_command(
+                    start_cmd, specifier_indices={len(start_cmd) - 1}
+                ),
                 unit_dict={"Description": "Maestral daemon for the config %i"},
                 service_dict={
                     "Type": "notify",
                     "WatchdogSec": "30",
                     "Restart": "on-failure",
                     "RestartSec": "10",
-                    "ExecStop": " ".join(stop_cmd),
+                    "ExecStop": _format_systemd_command(
+                        stop_cmd, specifier_indices={len(stop_cmd) - 1}
+                    ),
                     "ExecStopPost": f'/usr/bin/env bash -c "{notify_failure}"',
-                    "Environment": " ".join(f"{k}={v}" for k, v in ENV.items()),
+                    "Environment": " ".join(
+                        _systemd_quote_arg(f"{k}={v}") for k, v in ENV.items()
+                    ),
                 },
             )
 

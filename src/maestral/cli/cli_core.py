@@ -167,9 +167,11 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
         CommunicationError,
         MaestralProxy,
         Start,
+        SystemdNotifier,
         is_running,
         start_maestral_daemon,
         start_maestral_daemon_process,
+        stop_maestral_daemon_process,
         wait_for_startup,
     )
 
@@ -178,61 +180,101 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
         return
 
     @convert_api_errors
-    def startup_dialog() -> None:
+    def startup_dialog(*, check_fatal_errors: bool = False) -> None:
         try:
             wait_for_startup(config_name)
-        except CommunicationError:
-            return
+        except CommunicationError as exc:
+            raise CliException(
+                "Could not connect to Maestral daemon after startup."
+            ) from exc
 
-        m = MaestralProxy(config_name)
+        with MaestralProxy(config_name) as m:
+            if m.pending_link:
+                link_dialog(m)
 
-        if m.pending_link:
-            link_dialog(m)
+            if m.pending_dropbox_folder:
+                path = select_dbx_path_dialog(config_name, allow_merge=True)
 
-        if m.pending_dropbox_folder:
-            path = select_dbx_path_dialog(config_name, allow_merge=True)
+                while True:
+                    try:
+                        m.create_dropbox_directory(path)
+                        break
+                    except OSError:
+                        warn(
+                            "Could not create folder. Please make sure that you have "
+                            "permissions to write to the selected location or choose a "
+                            "different location."
+                        )
 
-            while True:
-                try:
-                    m.create_dropbox_directory(path)
-                    break
-                except OSError:
-                    warn(
-                        "Could not create folder. Please make sure that you have "
-                        "permissions to write to the selected location or choose a "
-                        "different location."
+                include_all = confirm("Would you like sync all folders?")
+
+                if not include_all:
+                    # get all top-level Dropbox folders
+                    info("Loading...")
+                    entries = m.list_folder("/", recursive=False)
+
+                    names = [e.name for e in entries if isinstance(e, FolderMetadata)]
+
+                    choices = select_multiple(
+                        "Choose which folders to include", options=names
                     )
 
-            include_all = confirm("Would you like sync all folders?")
+                    excluded_paths = [
+                        f"/{name}"
+                        for index, name in enumerate(names)
+                        if index not in choices
+                    ]
 
-            if not include_all:
-                # get all top-level Dropbox folders
-                info("Loading...")
-                entries = m.list_folder("/", recursive=False)
+                    m.excluded_items = excluded_paths
 
-                names = [e.name for e in entries if isinstance(e, FolderMetadata)]
+                ok("Setup completed. Starting sync.")
 
-                choices = select_multiple(
-                    "Choose which folders to include", options=names
-                )
-
-                excluded_paths = [
-                    f"/{name}"
-                    for index, name in enumerate(names)
-                    if index not in choices
-                ]
-
-                m.excluded_items = excluded_paths
-
-            ok("Setup completed. Starting sync.")
-
-        m.start_sync()
+            m.start_sync()
+            if check_fatal_errors:
+                wait_preflight = getattr(m, "wait_for_startup_preflight", None)
+                if callable(wait_preflight):
+                    preflight_ok = bool(wait_preflight(timeout=30.0))
+                    if m.fatal_errors:
+                        fatal = m.fatal_errors[0]
+                        raise CliException(f"{fatal.title}. {fatal.message}")
+                    if not preflight_ok:
+                        raise CliException(
+                            "Startup preflight did not complete cleanly."
+                        )
+                elif m.fatal_errors:
+                    fatal = m.fatal_errors[0]
+                    raise CliException(f"{fatal.title}. {fatal.message}")
 
     if foreground:
-        setup_thread = threading.Thread(target=startup_dialog, daemon=True)
+        setup_error: list[BaseException] = []
+
+        def foreground_setup() -> None:
+            try:
+                startup_dialog(check_fatal_errors=True)
+            except BaseException as exc:
+                if isinstance(exc, SystemExit) and exc.code in (None, 0):
+                    return
+                setup_error.append(exc)
+                # Ensure the foreground daemon exits instead of staying READY=1
+                # with a failed startup thread.
+                try:
+                    with MaestralProxy(config_name) as proxy:
+                        proxy.shutdown_daemon()
+                except Exception:
+                    stop_maestral_daemon_process(config_name)
+            else:
+                SystemdNotifier().notify("READY=1")
+
+        setup_thread = threading.Thread(target=foreground_setup, daemon=True)
         setup_thread.start()
 
-        start_maestral_daemon(config_name, log_to_stderr=verbose)
+        start_maestral_daemon(config_name, log_to_stderr=verbose, defer_ready=True)
+        setup_thread.join(timeout=5)
+        if setup_error:
+            err = setup_error[0]
+            if isinstance(err, SystemExit):
+                raise err
+            raise CliException(str(err) or type(err).__name__) from err
 
     else:
         echo("Starting Maestral...", nl=False)
@@ -246,6 +288,7 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
         else:
             echo("\rStarting Maestral...        " + FAILED)
             echo("Please check logs for more information.")
+            raise CliException("Failed to start Maestral daemon.")
 
         startup_dialog()
 

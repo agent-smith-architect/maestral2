@@ -9,7 +9,7 @@ events.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Type, Union
+from typing import TYPE_CHECKING, Union
 
 from watchdog.utils import platform
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 ObserverType = Union["InotifyObserver", "FSEventsObserver", "OrderedPollingObserver"]
-Observer: Type[ObserverType]
+Observer: type[ObserverType]
 
 
 if platform.is_linux():

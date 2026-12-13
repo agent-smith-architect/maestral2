@@ -74,10 +74,13 @@ def excluded_list(m: Maestral) -> None:
 @inject_proxy(fallback=True, existing_config=True)
 @convert_api_errors
 def excluded_add(m: Maestral, dropbox_paths: list[str]) -> None:
-    if any(p == "/" for p in dropbox_paths):
+    if any(p.rstrip("/") == "" for p in dropbox_paths):
         raise CliException("Cannot exclude the root directory.")
 
-    m.exclude_items(*dropbox_paths)
+    try:
+        m.exclude_items(*dropbox_paths)
+    except ValueError as exc:
+        raise CliException(str(exc)) from exc
     for path in dropbox_paths:
         ok(f"Excluded '{path}'")
 

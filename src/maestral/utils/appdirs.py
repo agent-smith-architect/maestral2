@@ -3,11 +3,12 @@ This module contains functions to retrieve platform dependent locations to store
 data. It supports macOS and Linux.
 """
 
+from __future__ import annotations
+
 # system imports
 import os
 import platform
 from os import path as osp
-from typing import Optional
 
 __all__ = [
     "get_log_path",
@@ -21,12 +22,26 @@ __all__ = [
 
 
 def to_full_path(
-    path: str, subfolder: Optional[str], filename: Optional[str], create: bool
+    path: str,
+    subfolder: str | None,
+    filename: str | None,
+    create: bool,
+    *,
+    dir_mode: int | None = None,
 ) -> str:
     if subfolder:
         path = osp.join(path, subfolder)
     if create:
-        os.makedirs(path, exist_ok=True)
+        if dir_mode is not None:
+            os.makedirs(path, mode=dir_mode, exist_ok=True)
+            try:
+                st = os.lstat(path)
+                if st.st_uid == os.getuid() and (st.st_mode & 0o7777) != dir_mode:
+                    os.chmod(path, dir_mode)
+            except OSError:
+                pass
+        else:
+            os.makedirs(path, exist_ok=True)
     if filename:
         path = osp.join(path, filename)
     return path
@@ -50,7 +65,7 @@ home_dir = get_home_dir()
 
 
 def get_conf_path(
-    subfolder: Optional[str] = None, filename: Optional[str] = None, create: bool = True
+    subfolder: str | None = None, filename: str | None = None, create: bool = True
 ) -> str:
     """
     Returns the default config path for the platform. This will be:
@@ -75,7 +90,7 @@ def get_conf_path(
 
 
 def get_data_path(
-    subfolder: Optional[str] = None, filename: Optional[str] = None, create: bool = True
+    subfolder: str | None = None, filename: str | None = None, create: bool = True
 ) -> str:
     """
     Returns the default path to save application data for the platform. This will be:
@@ -103,7 +118,7 @@ def get_data_path(
 
 
 def get_cache_path(
-    subfolder: Optional[str] = None, filename: Optional[str] = None, create: bool = True
+    subfolder: str | None = None, filename: str | None = None, create: bool = True
 ) -> str:
     """
     Returns the default cache path for the platform. This will be:
@@ -117,9 +132,9 @@ def get_cache_path(
     :param create: If ``True``, the folder ``subfolder`` will be created on-demand.
     """
     if platform.system() == "Darwin":
-        cache_path = osp.join(home_dir, "Library", "Caches")
+        cache_path = osp.join(get_home_dir(), "Library", "Caches")
     elif platform.system() == "Linux":
-        fallback = osp.join(home_dir, ".cache")
+        fallback = osp.join(get_home_dir(), ".cache")
         cache_path = os.environ.get("XDG_CACHE_HOME", fallback)
     else:
         raise RuntimeError("Platform not supported")
@@ -128,7 +143,7 @@ def get_cache_path(
 
 
 def get_log_path(
-    subfolder: Optional[str] = None, filename: Optional[str] = None, create: bool = True
+    subfolder: str | None = None, filename: str | None = None, create: bool = True
 ) -> str:
     """
     Returns the default log path for the platform. This will be:
@@ -142,7 +157,7 @@ def get_log_path(
     :param create: If ``True``, the folder ``subfolder`` will be created on-demand.
     """
     if platform.system() == "Darwin":
-        log_path = osp.join(home_dir, "Library", "Logs")
+        log_path = osp.join(get_home_dir(), "Library", "Logs")
     elif platform.system() == "Linux":
         log_path = get_cache_path(create=False)
     else:
@@ -151,7 +166,7 @@ def get_log_path(
     return to_full_path(log_path, subfolder, filename, create)
 
 
-def get_autostart_path(filename: Optional[str] = None, create: bool = True) -> str:
+def get_autostart_path(filename: str | None = None, create: bool = True) -> str:
     """
     Returns the default path for login items for the platform. This will be:
 
@@ -163,7 +178,7 @@ def get_autostart_path(filename: Optional[str] = None, create: bool = True) -> s
     :param create: If ``True``, the folder ``subfolder`` will be created on-demand.
     """
     if platform.system() == "Darwin":
-        autostart_path = osp.join(home_dir, "Library", "LaunchAgents")
+        autostart_path = osp.join(get_home_dir(), "Library", "LaunchAgents")
     elif platform.system() == "Linux":
         autostart_path = get_conf_path("autostart", create=create)
     else:
@@ -176,7 +191,7 @@ def get_autostart_path(filename: Optional[str] = None, create: bool = True) -> s
 
 
 def get_runtime_path(
-    subfolder: Optional[str] = None, filename: Optional[str] = None, create: bool = True
+    subfolder: str | None = None, filename: str | None = None, create: bool = True
 ) -> str:
     """
     Returns the default runtime path for the platform. This will be:
@@ -197,4 +212,7 @@ def get_runtime_path(
     else:
         raise RuntimeError("Platform not supported")
 
-    return to_full_path(runtime_path, subfolder, filename, create)
+    # Enforce owner-private permissions on app-owned runtime subdirectories that
+    # hold the IPC Unix socket and daemon lock file.
+    dir_mode = 0o700 if subfolder else None
+    return to_full_path(runtime_path, subfolder, filename, create, dir_mode=dir_mode)

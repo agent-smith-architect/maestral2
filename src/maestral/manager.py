@@ -10,21 +10,28 @@ import json
 # system imports
 import os
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import wraps
 from queue import Empty, Queue
 from tempfile import NamedTemporaryFile, mkdtemp
-from threading import Event, RLock, Thread
-from typing import Any, Callable, Generic, Iterator, TypeVar
-
-from typing_extensions import Concatenate, ParamSpec
+from threading import Event, Lock, RLock, Thread, current_thread
+from typing import Any, Concatenate, Generic, ParamSpec, TypeVar
 
 # local imports
 from . import __url__, notify
 from .client import API_HOST
 from .config import MaestralConfig, MaestralState, PersistentMutableSet
 from .config.user import UserConfig
-from .constants import CONNECTED, CONNECTING, DISCONNECTED, IDLE, PAUSED, SYNCING
+from .constants import (
+    CONNECTED,
+    CONNECTING,
+    DISCONNECTED,
+    FILE_CACHE,
+    IDLE,
+    PAUSED,
+    SYNCING,
+)
 from .core import TeamRootInfo, UserRootInfo
 from .exceptions import (
     CancelledError,
@@ -37,13 +44,15 @@ from .exceptions import (
 )
 from .fsevents import Observer, ObserverType
 from .logging import scoped_logger
+from .models import SyncDirection
 from .notify import MaestralDesktopNotifier
 from .sync import SyncEngine
 from .utils import removeprefix
 from .utils.appdirs import get_data_path
 from .utils.integration import check_connection, get_inotify_limits
 from .utils.path import (
-    delete,
+    generate_cc_name,
+    get_existing_equivalent_paths,
     is_child,
     is_equal_or_child,
     move,
@@ -135,10 +144,20 @@ class SyncManager:
         self._logger = scoped_logger(__name__, self.sync.config_name)
 
         self._lock = RLock()
+        self._migration_lock = Lock()
+        self._migration_active = False
+        self._migration_owner_gen: int | None = None
+        self._restart_after_migration = False
 
         self.running = Event()
         self.startup_completed = Event()
+        self.startup_preflight_completed = Event()
+        self._preflight_succeeded = False
+        self._preflight_generation = 0
         self.autostart = Event()
+        self._generation = 0
+        self._cancel_event = Event()
+        self._worker_threads: list[Thread] = []
 
         self.download_queue = PersistentQueue(self._state, "sync", "pending_downloads")
 
@@ -189,15 +208,52 @@ class SyncManager:
         if self.running.is_set():
             return
 
+        if self._migration_active or self._migration_owner_gen == self._generation:
+            # Never spawn an observer or workers while a migration owns filesystem
+            # mutation (even if pause/stop advanced _generation). Defer start until
+            # migration releases ownership and keep preflight pending for waiters.
+            self._restart_after_migration = True
+            self.autostart.set()
+            if self.startup_preflight_completed.is_set():
+                self.startup_preflight_completed = Event()
+                self._preflight_succeeded = False
+            return
+
         if not check_connection(DROPBOX_API_HOSTNAME, logger=self._logger):
+            try:
+                self.sync.ensure_dropbox_folder_present()
+                self._assert_no_interrupted_migration()
+            except Exception as err:
+                title = getattr(err, "title", "Unexpected error")
+                message = getattr(err, "message", "Please restart to continue syncing")
+                self._logger.error(title, exc_info=True)
+                if self.desktop_notifier:
+                    self.desktop_notifier.notify(title, message, level=notify.ERROR)
+                self._preflight_succeeded = False
+                self._preflight_generation = self._generation
+                self.startup_preflight_completed.set()
+                return
             # Schedule autostart when connection becomes available.
             self.autostart.set()
+            self._preflight_succeeded = True
+            self._preflight_generation = self._generation
+            self.startup_preflight_completed.set()
             self._logger.info(CONNECTING)
             return
 
-        # create a new set of events to let old threads die down
+        # create a new generation and isolated events/cancellation for workers
+        self._generation += 1
+        generation = self._generation
+        cancel_event = Event()
+        self._cancel_event = cancel_event
         self.running = Event()
         self.startup_completed = Event()
+        old_preflight = self.startup_preflight_completed
+        self.startup_preflight_completed = Event()
+        self._preflight_succeeded = False
+        self._preflight_generation = generation
+        old_preflight.set()
+        workers: list[Thread] = []
 
         self.startup_thread = Thread(
             target=self.startup_worker,
@@ -206,9 +262,13 @@ class SyncManager:
                 self.running,
                 self.startup_completed,
                 self.autostart,
+                generation,
+                cancel_event,
+                self.startup_preflight_completed,
             ),
             name="maestral-sync-startup",
         )
+        workers.append(self.startup_thread)
 
         if self._conf.get("sync", "download"):
             self.download_thread = Thread(
@@ -218,6 +278,8 @@ class SyncManager:
                     self.running,
                     self.startup_completed,
                     self.autostart,
+                    generation,
+                    cancel_event,
                 ),
                 name="maestral-download",
             )
@@ -228,9 +290,12 @@ class SyncManager:
                     self.running,
                     self.startup_completed,
                     self.autostart,
+                    generation,
+                    cancel_event,
                 ),
                 name="maestral-folder-download",
             )
+            workers.extend((self.download_thread, self.download_thread_added_folder))
 
         enable_upload = self._conf.get("sync", "upload")
         enable_download = self._conf.get("sync", "download")
@@ -243,9 +308,12 @@ class SyncManager:
                     self.running,
                     self.startup_completed,
                     self.autostart,
+                    generation,
+                    cancel_event,
                 ),
                 name="maestral-upload",
             )
+            workers.append(self.upload_thread)
 
             if not self.local_observer_thread:
                 try:
@@ -256,8 +324,11 @@ class SyncManager:
                         self.desktop_notifier.notify(
                             exc.title, exc.message, level=notify.ERROR
                         )
+                    self._preflight_succeeded = False
+                    self.startup_preflight_completed.set()
                     return
 
+        self._worker_threads = workers
         self.running.set()
         self.autostart.set()
 
@@ -336,49 +407,138 @@ class SyncManager:
 
         return local_observer_thread
 
-    @_with_lock
-    def stop(self) -> None:
-        """Stops syncing and destroys worker threads."""
-        if self.running.is_set():
-            self._logger.info("Shutting down threads...")
+    def _join_workers(self, workers: list[Thread], timeout: float = 2.0) -> None:
+        caller = current_thread()
+        deadline = time.monotonic() + timeout
+        for worker in workers:
+            if worker is caller or not worker.is_alive():
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            worker.join(timeout=remaining)
 
-        self.sync.fs_events.disable()
-        self.running.clear()
-        self.startup_completed.clear()
-        self.autostart.clear()
+    def wait_for_startup_preflight(self, timeout: float = 30.0) -> bool:
+        """
+        Waits for startup preflight checks to succeed or fail on the active generation.
 
-        self.sync.cancel_sync()
+        Returns ``True`` only when the active generation explicitly succeeded preflight;
+        returns ``False`` on timeout, shutdown, or fatal error. If a path-root migration
+        restarts into a replacement generation, continues waiting until the replacement
+        generation's preflight resolves or ``timeout`` expires.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                ev = self.startup_preflight_completed
+                gen = self._generation
+                if ev.is_set():
+                    if self._preflight_succeeded and self._preflight_generation == gen:
+                        return True
+                    # Terminal stop/failure: neither running nor awaiting reconnect.
+                    if not self.running.is_set() and not self.autostart.is_set():
+                        return False
+                elif (
+                    not self.running.is_set()
+                    and not self.autostart.is_set()
+                    and self._migration_owner_gen != gen
+                ):
+                    return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not ev.wait(timeout=min(0.2, remaining)):
+                continue
+            with self._lock:
+                if self._generation != gen:
+                    # Generation changed (e.g. migration restarted sync or stopped);
+                    # re-evaluate on the active generation.
+                    continue
+                return self._preflight_succeeded and self._preflight_generation == gen
 
-        if self.local_observer_thread:
+    def _stop_internal(
+        self,
+        *,
+        expected_generation: int | None = None,
+        set_autostart: bool = False,
+        log_paused: bool = True,
+        close_connection_helper: bool = False,
+        always_cancel: bool = True,
+        keep_preflight_pending: bool = False,
+        entering_migration: bool = False,
+    ) -> int | None:
+        with self._lock:
+            if (
+                expected_generation is not None
+                and self._generation != expected_generation
+            ):
+                return None
+
+            if close_connection_helper:
+                self._connection_helper_running = False
+                self._connection_helper_stop.set()
+            elif self.running.is_set():
+                self._logger.info("Shutting down threads...")
+
+            self._generation += 1
+            stopped_gen = self._generation
+            self._restart_after_migration = False
+            if entering_migration:
+                # Publish migration ownership atomically with the generation bump
+                # BEFORE waking preflight waiters so foreground startup never treats
+                # worker-joining during migration as a terminal stop.
+                self._migration_owner_gen = stopped_gen
+            old_cancel = self._cancel_event
+            self._cancel_event = Event()
+            old_cancel.set()
+
+            self.sync.fs_events.disable()
+            self.running.clear()
+            old_startup_completed = self.startup_completed
+            self.startup_completed = Event()
+            old_startup_completed.set()
+            old_preflight = self.startup_preflight_completed
+            self._preflight_succeeded = False
+            self.startup_preflight_completed = Event()
+            if not (keep_preflight_pending or set_autostart):
+                # Terminal stop/pause/fatal-error resolves preflight immediately.
+                self.startup_preflight_completed.set()
+            old_preflight.set()
+            if set_autostart:
+                self.autostart.set()
+            else:
+                self.autostart.clear()
+            workers = list(self._worker_threads)
+            self._worker_threads.clear()
             observer = self.local_observer_thread
             self.local_observer_thread = None
+
+        if always_cancel or self.sync.busy():
+            self.sync.cancel_sync(cancel_event=old_cancel)
+
+        if observer:
             observer.stop()
             observer.join(timeout=2.0)
 
-        self._logger.info(PAUSED)
+        self._join_workers(workers, timeout=2.0)
 
-    @_with_lock
+        if close_connection_helper and self.connection_helper.is_alive():
+            self.connection_helper.join(timeout=1.0)
+
+        if log_paused:
+            self._logger.info(PAUSED)
+
+        return stopped_gen
+
+    def stop(self) -> None:
+        """Stops syncing and shuts down worker threads cleanly."""
+        self._stop_internal(log_paused=True, always_cancel=True)
+
     def close(self) -> None:
         """Stops background helpers and active sync threads without extra pause logs."""
-        self._connection_helper_running = False
-        self._connection_helper_stop.set()
-
-        self.sync.fs_events.disable()
-        self.running.clear()
-        self.startup_completed.clear()
-        self.autostart.clear()
-
-        if self.sync.busy():
-            self.sync.cancel_sync()
-
-        if self.local_observer_thread:
-            observer = self.local_observer_thread
-            self.local_observer_thread = None
-            observer.stop()
-            observer.join(timeout=2.0)
-
-        if self.connection_helper.is_alive():
-            self.connection_helper.join(timeout=1.0)
+        self._stop_internal(
+            log_paused=False,
+            close_connection_helper=True,
+            always_cancel=False,
+        )
 
     def reset_sync_state(self) -> None:
         """Resets all saved sync state. Settings are not affected."""
@@ -409,29 +569,109 @@ class SyncManager:
 
     # ---- path root management --------------------------------------------------------
 
-    def check_and_update_path_root(self) -> bool:
+    def check_and_update_path_root(
+        self, *, expected_generation: int | None = None
+    ) -> bool:
         """
         Checks if the user's root namespace corresponds to the currently configured
         path root. Updates the root namespace if required and migrates the local
         folder structure. Syncing will be paused during the migration.
 
+        :param expected_generation: When called by a sync worker, refuse to stop or
+            migrate if a newer generation has already replaced it.
         :returns: Whether the path root was updated.
         """
-        self._assert_no_interrupted_migration()
+        with self._migration_lock:
+            self._assert_no_interrupted_migration()
 
-        if self._needs_path_root_update():
-            was_running = self.running.is_set()
-            self.stop()
-            self._update_path_root()
+            with self._lock:
+                if (
+                    expected_generation is not None
+                    and self._generation != expected_generation
+                ):
+                    return False
 
-            if was_running:
-                self._logger.info("Restarting sync")
-                self.start()
+            if self._needs_path_root_update():
+                with self._lock:
+                    if (
+                        expected_generation is not None
+                        and self._generation != expected_generation
+                    ):
+                        return False
+                    was_running = self.running.is_set()
 
-            return True
-        else:
-            self._logger.debug("Path root is up to date")
-            return False
+                migration_gen = self._stop_internal(
+                    expected_generation=expected_generation,
+                    log_paused=True,
+                    always_cancel=True,
+                    keep_preflight_pending=True,
+                    entering_migration=True,
+                )
+                if migration_gen is None:
+                    return False
+
+                # Re-validate generation ownership AFTER worker joining and BEFORE any
+                # filesystem mutation so an obsolete worker can never migrate after a
+                # replacement generation or pause intervened.
+                with self._lock:
+                    if (
+                        self._generation != migration_gen
+                        or not self._connection_helper_running
+                    ):
+                        if self._migration_owner_gen == migration_gen:
+                            self._migration_owner_gen = None
+                        return False
+                    self._migration_active = True
+                    self._restart_after_migration = False
+
+                try:
+                    self._update_path_root()
+                except Exception as err:
+                    if expected_generation is not None:
+                        # Migration intentionally bumped self._generation when stopping
+                        # workers above; report migration failures directly instead of
+                        # letting the outer worker handler treat them as obsolete.
+                        title = getattr(err, "title", "Unexpected error")
+                        message = getattr(
+                            err, "message", "Please restart to continue syncing"
+                        )
+                        self._logger.error(title, exc_info=True)
+                        if self.desktop_notifier:
+                            self.desktop_notifier.notify(
+                                title, message, level=notify.ERROR
+                            )
+                    with self._lock:
+                        self._migration_active = False
+                        if self._migration_owner_gen == migration_gen:
+                            self._migration_owner_gen = None
+                        self._restart_after_migration = False
+                        if not self.running.is_set():
+                            self.autostart.clear()
+                            self._preflight_succeeded = False
+                            self.startup_preflight_completed.set()
+                    raise
+
+                with self._lock:
+                    self._migration_active = False
+                    if self._migration_owner_gen == migration_gen:
+                        self._migration_owner_gen = None
+                    restart_requested = self._restart_after_migration
+                    self._restart_after_migration = False
+                    should_restart = self._connection_helper_running and (
+                        restart_requested
+                        or (was_running and self._generation == migration_gen)
+                    )
+                    if should_restart:
+                        self._logger.info("Restarting sync")
+                        self.start()
+                    elif not self.running.is_set():
+                        self._preflight_succeeded = False
+                        self.startup_preflight_completed.set()
+
+                return True
+            else:
+                self._logger.debug("Path root is up to date")
+                return False
 
     def _needs_path_root_update(self) -> bool:
         """
@@ -575,7 +815,8 @@ class SyncManager:
         local_user_home_path = self.sync.to_local_path_from_cased(new_user_home_path)
 
         try:
-            local_dropbox_dirlist = list(os.scandir(self.sync.dropbox_path))
+            with os.scandir(self.sync.dropbox_path) as it:
+                local_dropbox_dirlist = list(it)
         except (FileNotFoundError, NotADirectoryError):
             title = "Dropbox folder missing"
             msg = (
@@ -585,32 +826,120 @@ class SyncManager:
             raise NoDropboxDirError(title, msg)
 
         with self.sync.sync_lock:
+            self.sync.ensure_relocation_reconciled()
             self._assert_no_interrupted_migration(local_dropbox_dirlist)
+            # Complete pending exclusion cleanups against the PRE-MIGRATION layout
+            # before moving any directories (never replay old paths post-migration).
+            try:
+                self.sync.resume_pending_excluded_deletions(raise_on_error=False)
+            except Exception:
+                pass
+            with os.scandir(self.sync.dropbox_path) as it:
+                local_dropbox_dirlist = list(it)
+            old_excluded_items = self.sync.excluded_items
+
+            new_user_home_path_lower = normalize(new_user_home_path)
+            home_changed = (
+                current_root_type == "team"
+                and new_root_type == "team"
+                and (
+                    current_user_home_path_lower != new_user_home_path_lower
+                    or current_user_home_path != new_user_home_path
+                )
+            )
 
             top_home_lower = normalize(
                 current_user_home_path.lstrip("/").split("/", 1)[0]
             )
             old_home_root = None
-            if current_root_type == "team" and new_root_type == "user":
+            if current_root_type == "team" and new_root_type in ("user", "team"):
                 try:
-                    old_home_root = to_existing_unnormalized_path(
-                        current_user_home_path, root=self.sync.dropbox_path
-                    )
-                except (FileNotFoundError, NotADirectoryError):
-                    # Earlier versions left no journal. A missing personal folder plus
-                    # unindexed files may be the result of a partly completed move.
-                    if local_dropbox_dirlist and (
-                        self.sync.get_index_entry(current_user_home_path_lower)
-                        or any(
-                            not self.sync.get_index_entry_for_local_path(entry.path)
-                            for entry in local_dropbox_dirlist
+                    if self.sync.is_fs_case_sensitive:
+                        exact_home = os.path.normpath(
+                            os.path.join(
+                                self.sync.dropbox_path,
+                                current_user_home_path.lstrip("/"),
+                            )
                         )
-                    ):
-                        raise MaestralApiError(
-                            "Cannot identify personal files after leaving a team",
-                            "Your personal folder is missing. Back up the Dropbox folder "
-                            "and restore the personal folder before retrying the migration.",
-                        ) from None
+                        dir_candidates = [
+                            c
+                            for c in get_existing_equivalent_paths(
+                                current_user_home_path, root=self.sync.dropbox_path
+                            )
+                            if os.path.isdir(c) and not os.path.islink(c)
+                        ]
+                        exact_matches = [
+                            c
+                            for c in dir_candidates
+                            if os.path.normpath(c) == exact_home
+                        ]
+                        if exact_matches:
+                            old_home_root = exact_matches[0]
+                        else:
+                            idx_home = self.sync.get_index_entry(
+                                current_user_home_path_lower
+                            )
+                            idx_matches: list[str] = []
+                            if idx_home is not None and idx_home.dbx_path_cased:
+                                idx_norm = os.path.normpath(
+                                    self.sync.to_local_path_from_cased(
+                                        idx_home.dbx_path_cased
+                                    )
+                                )
+                                idx_matches = [
+                                    c
+                                    for c in dir_candidates
+                                    if os.path.normpath(c) == idx_norm
+                                ]
+                            if idx_matches:
+                                old_home_root = idx_matches[0]
+                            elif len(dir_candidates) == 1:
+                                old_home_root = dir_candidates[0]
+                            elif len(dir_candidates) > 1:
+                                raise MaestralApiError(
+                                    "Cannot identify personal files during team migration",
+                                    "Multiple case-variant personal folders exist on this "
+                                    "case-sensitive filesystem and none matches the expected "
+                                    f'"{current_user_home_path}" spelling. Disambiguate '
+                                    "them before retrying the migration.",
+                                )
+                            else:
+                                raise FileNotFoundError(exact_home)
+                    else:
+                        old_home_root = to_existing_unnormalized_path(
+                            current_user_home_path, root=self.sync.dropbox_path
+                        )
+                except (FileNotFoundError, NotADirectoryError):
+                    if new_root_type == "user" or home_changed:
+                        # Earlier versions left no journal. A missing personal folder plus
+                        # unindexed files may be the result of a partly completed move.
+                        non_cache_entries = [
+                            e for e in local_dropbox_dirlist if e.name != FILE_CACHE
+                        ]
+                        if non_cache_entries and (
+                            self.sync.get_index_entry(current_user_home_path_lower)
+                            or any(
+                                not self.sync.get_index_entry_for_local_path(entry.path)
+                                for entry in non_cache_entries
+                            )
+                        ):
+                            raise MaestralApiError(
+                                "Cannot identify personal files during team migration",
+                                "Your personal folder is missing. Back up the Dropbox folder "
+                                "and restore the personal folder before retrying the migration.",
+                            ) from None
+
+            def _is_personal_home_entry(entry: os.DirEntry[str]) -> bool:
+                if old_home_root is not None:
+                    return is_equal_or_child(
+                        os.path.normpath(old_home_root),
+                        os.path.normpath(entry.path),
+                        case_sensitive=self.sync.is_fs_case_sensitive,
+                    )
+                return (
+                    entry.is_dir(follow_symlinks=False)
+                    and normalize(entry.name) == top_home_lower
+                )
 
             journal_payload: dict[str, Any] = {
                 "from_root_type": current_root_type,
@@ -649,7 +978,7 @@ class SyncManager:
 
                 try:
                     for entry in local_dropbox_dirlist:
-                        if entry.path != tmpdir:
+                        if entry.path != tmpdir and entry.name != FILE_CACHE:
                             new_path = f"{tmpdir}/{entry.name}"
                             self._logger.debug(
                                 "Moving to personal folder: %r → %r",
@@ -658,17 +987,23 @@ class SyncManager:
                             )
                             move(entry.path, new_path, raise_error=True)
 
+                    os.makedirs(
+                        os.path.dirname(local_user_home_path), exist_ok=True
+                    )
                     self._logger.debug("Moving %r → %r", tmpdir, local_user_home_path)
                     os.rename(tmpdir, local_user_home_path)
                 except Exception:
                     self._cleanup_empty_migration_dir(tmpdir)
                     raise
 
-                # Migrate all excluded items.
                 self._logger.debug("Migrating excluded items")
-                self.sync.excluded_items = {
-                    new_user_home_path + path for path in self.sync.excluded_items
+                new_excluded = {
+                    new_user_home_path_lower + path for path in old_excluded_items
                 }
+                self.sync.remap_pending_exclusions_for_path_root(
+                    new_excluded, lambda p: new_user_home_path_lower + p
+                )
+                self.sync.excluded_items = new_excluded
 
             elif new_root_type == "user" and current_root_type == "team":
                 # User left a team.
@@ -679,10 +1014,11 @@ class SyncManager:
                         "Migrating user files and removing team folders",
                     )
 
-                # Remove all team folders (match home folder case/Unicode-insensitively).
+                # Remove synced team folders; preserve any containing unsynced local content.
+                # Keep Maestral's own cache directory at the Dropbox root.
                 for entry in local_dropbox_dirlist:
-                    if normalize(entry.name) != top_home_lower:
-                        delete(entry.path, raise_error=True)
+                    if entry.name != FILE_CACHE and not _is_personal_home_entry(entry):
+                        self._remove_or_preserve_team_entry(entry)
 
                 # Migrate user folders to local Dropbox root. We do this by renaming the
                 # user home to a temporary name and then moving its contents to the
@@ -696,9 +1032,53 @@ class SyncManager:
                 try:
                     if old_home_root is not None:
                         os.rename(old_home_root, tmpdir)
-                        for entry in list(os.scandir(tmpdir)):
+                        with os.scandir(tmpdir) as scan_it:
+                            staged_entries = list(scan_it)
+                        for entry in staged_entries:
                             new_path = f"{self.sync.dropbox_path}/{entry.name}"
-                            move(entry.path, new_path, raise_error=True)
+                            try:
+                                move(
+                                    entry.path,
+                                    new_path,
+                                    raise_error=True,
+                                    overwrite=False,
+                                )
+                            except FileExistsError:
+                                # Preserve any pre-existing colliding item at root
+                                # instead of overwriting it (protects open writers).
+                                parent_dir = os.path.dirname(
+                                    os.path.normpath(self.sync.dropbox_path)
+                                )
+                                for _b_attempt in range(16):
+                                    suffix = (
+                                        "unsynced team backup"
+                                        if _b_attempt < 8
+                                        else f"unsynced team backup {_b_attempt}"
+                                    )
+                                    backup_dest = generate_cc_name(
+                                        os.path.join(parent_dir, entry.name),
+                                        suffix=suffix,
+                                    )
+                                    try:
+                                        move(
+                                            new_path,
+                                            backup_dest,
+                                            raise_error=True,
+                                            overwrite=False,
+                                        )
+                                        break
+                                    except FileExistsError:
+                                        continue
+                                else:
+                                    raise FileExistsError(
+                                        f'Could not back up colliding "{new_path}"'
+                                    )
+                                move(
+                                    entry.path,
+                                    new_path,
+                                    raise_error=True,
+                                    overwrite=False,
+                                )
                             self._logger.debug(
                                 "Moved to root folder: %r → %r", entry.path, new_path
                             )
@@ -712,11 +1092,20 @@ class SyncManager:
                 # prefix from excluded items. If the user folder itself is
                 # excluded, keep it excluded.
                 self._logger.debug("Migrating excluded items")
-                self.sync.excluded_items = {
+                new_excluded = {
                     removeprefix(path, current_user_home_path_lower)
-                    for path in self.sync.excluded_items
+                    for path in old_excluded_items
                     if is_child(path, current_user_home_path_lower)
                 }
+                self.sync.remap_pending_exclusions_for_path_root(
+                    new_excluded,
+                    lambda p: (
+                        removeprefix(p, current_user_home_path_lower)
+                        if is_child(p, current_user_home_path_lower)
+                        else None
+                    ),
+                )
+                self.sync.excluded_items = new_excluded
 
             elif new_root_type == "team" and current_root_type == "team":
                 # User switched between different teams.
@@ -726,21 +1115,82 @@ class SyncManager:
                         f"Switched teams to {team_name}", "Updating team folders"
                     )
 
-                # Remove all team folders, leave user folder alone.
+                # Remove synced team folders; preserve any containing unsynced local content.
+                # Keep Maestral's own cache directory at the Dropbox root.
                 for entry in local_dropbox_dirlist:
-                    if normalize(entry.name) != top_home_lower:
-                        delete(entry.path, raise_error=True)
-                        self._logger.debug("Deleted team folder: %r", entry.path)
+                    if entry.name != FILE_CACHE and not _is_personal_home_entry(entry):
+                        self._remove_or_preserve_team_entry(entry)
+                        self._logger.debug("Processed team folder: %r", entry.path)
+
+                # If the personal home folder path changed (including case-only
+                # renames such as /Home -> /HOME), relocate the physical personal
+                # directory under the migration journal.
+                if (
+                    home_changed
+                    and old_home_root is not None
+                    and os.path.normpath(old_home_root)
+                    != os.path.normpath(local_user_home_path)
+                ):
+                    tmpdir = mkdtemp(
+                        prefix=_MIGRATION_DIR_PREFIX, dir=self.sync.dropbox_path
+                    )
+                    journal_payload["staging_dir"] = tmpdir
+                    self._write_migration_journal(journal_payload)
+                    try:
+                        os.rename(old_home_root, tmpdir)
+                        os.makedirs(
+                            os.path.dirname(local_user_home_path), exist_ok=True
+                        )
+                        self._logger.debug(
+                            "Moving personal home %r → %r", tmpdir, local_user_home_path
+                        )
+                        os.rename(tmpdir, local_user_home_path)
+                    except Exception:
+                        self._cleanup_empty_migration_dir(tmpdir)
+                        raise
 
                 # Migrate excluded items:
-                # Prune all teams folders from excluded list. If the user folder
-                # itself is excluded, keep it excluded.
+                # Prune all old team folders and remap personal exclusions to new home.
                 self._logger.debug("Migrating excluded items")
-                self.sync.excluded_items = {
-                    path
-                    for path in self.sync.excluded_items
-                    if is_equal_or_child(path, current_user_home_path_lower)
-                }
+                if home_changed:
+                    migrated_excluded: set[str] = set()
+                    for path in old_excluded_items:
+                        if path == current_user_home_path_lower:
+                            migrated_excluded.add(new_user_home_path_lower)
+                        elif is_child(path, current_user_home_path_lower):
+                            migrated_excluded.add(
+                                new_user_home_path_lower
+                                + removeprefix(path, current_user_home_path_lower)
+                            )
+
+                    def _remap_team_home(p: str) -> str | None:
+                        if p == current_user_home_path_lower:
+                            return new_user_home_path_lower
+                        if is_child(p, current_user_home_path_lower):
+                            return new_user_home_path_lower + removeprefix(
+                                p, current_user_home_path_lower
+                            )
+                        return None
+
+                    self.sync.remap_pending_exclusions_for_path_root(
+                        migrated_excluded, _remap_team_home
+                    )
+                    self.sync.excluded_items = migrated_excluded
+                else:
+                    kept_excluded = {
+                        path
+                        for path in old_excluded_items
+                        if is_equal_or_child(path, current_user_home_path_lower)
+                    }
+                    self.sync.remap_pending_exclusions_for_path_root(
+                        kept_excluded,
+                        lambda p: (
+                            p
+                            if is_equal_or_child(p, current_user_home_path_lower)
+                            else None
+                        ),
+                    )
+                    self.sync.excluded_items = kept_excluded
 
             # Update path root of client and reset index/cursors before clearing
             # the recovery journal so a late crash cannot resume with a stale index.
@@ -749,6 +1199,130 @@ class SyncManager:
 
             if is_destructive_migration:
                 self._clear_migration_journal()
+
+    def _has_unsynced_local_content(self, local_path: str) -> bool:
+        """
+        Returns True if ``local_path`` (or any descendant, including ``.mignore``d or
+        unreadable entries) has persisted upload errors, is absent from our index,
+        mismatches indexed type/target, or has unsynced local modifications.
+
+        Fails safe (returns ``True``) whenever synchronized status cannot be proven.
+        """
+        try:
+            dbx_path_lower = self.sync.to_dbx_path_lower(local_path)
+            if self.sync.sync_errors_for_path(
+                dbx_path_lower, direction=SyncDirection.Up
+            ):
+                return True
+
+            root_stat = os.lstat(local_path)
+            root_entry = self.sync.get_index_entry_for_local_path(local_path)
+            if root_entry is None:
+                return True
+            root_is_link = os.path.islink(local_path)
+            root_is_dir = not root_is_link and os.path.isdir(local_path)
+            if root_is_dir != root_entry.is_directory:
+                return True
+            if root_is_link:
+                if root_entry.symlink_target != os.readlink(local_path):
+                    return True
+            elif not root_is_dir:
+                if root_entry.symlink_target is not None or root_entry.last_sync is None:
+                    return True
+                if (
+                    root_stat.st_ctime > root_entry.last_sync
+                    or root_stat.st_mtime > root_entry.last_sync
+                ):
+                    return True
+                if self.sync._has_active_writer(local_path):
+                    return True
+
+            if root_is_dir:
+                stack = [local_path]
+                while stack:
+                    cur_dir = stack.pop()
+                    with os.scandir(cur_dir) as it:
+                        for child in it:
+                            child_stat = child.stat(follow_symlinks=False)
+                            child_is_link = child.is_symlink()
+                            child_is_dir = not child_is_link and child.is_dir(
+                                follow_symlinks=False
+                            )
+                            child_entry = self.sync.get_index_entry_for_local_path(
+                                child.path
+                            )
+                            if child_entry is None:
+                                return True
+                            if child_is_dir != child_entry.is_directory:
+                                return True
+                            if child_is_link:
+                                if child_entry.symlink_target != os.readlink(child.path):
+                                    return True
+                            elif child_is_dir:
+                                stack.append(child.path)
+                            else:
+                                if (
+                                    child_entry.symlink_target is not None
+                                    or child_entry.last_sync is None
+                                ):
+                                    return True
+                                if (
+                                    child_stat.st_ctime > child_entry.last_sync
+                                    or child_stat.st_mtime > child_entry.last_sync
+                                ):
+                                    return True
+                                if self.sync._has_active_writer(child.path):
+                                    return True
+
+            return self.sync._ctime_newer_than_last_sync(local_path)
+        except Exception:
+            # Fail safe: preserve content when unsynced status cannot be proven false.
+            return True
+
+    def _remove_or_preserve_team_entry(self, entry: os.DirEntry[str]) -> None:
+        def _preserve_entry() -> None:
+            parent_dir = os.path.dirname(os.path.normpath(self.sync.dropbox_path))
+            preserved_dest = ""
+            for _b_attempt in range(16):
+                suffix = (
+                    "unsynced team backup"
+                    if _b_attempt < 8
+                    else f"unsynced team backup {_b_attempt}"
+                )
+                cand = generate_cc_name(
+                    os.path.join(parent_dir, entry.name),
+                    suffix=suffix,
+                )
+                try:
+                    move(entry.path, cand, raise_error=True, overwrite=False)
+                    preserved_dest = cand
+                    break
+                except FileExistsError:
+                    continue
+            if not preserved_dest:
+                raise FileExistsError(
+                    f'Could not back up unsynced team entry "{entry.path}"'
+                )
+            self._logger.warning(
+                "Preserved team entry with unsynced local content: %r -> %r",
+                entry.path,
+                preserved_dest,
+            )
+            if self.desktop_notifier:
+                self.desktop_notifier.notify(
+                    "Preserved unsynced team files",
+                    f'Moved "{entry.name}" to "{preserved_dest}" before team migration.',
+                    level=notify.SYNCISSUE,
+                )
+
+        if self._has_unsynced_local_content(entry.path):
+            _preserve_entry()
+        elif not self.sync._delete_verified_team_entry(entry.path):
+            if os.path.lexists(entry.path):
+                _preserve_entry()
+
+    def _is_current_generation(self, generation: int, running: Event) -> bool:
+        return running.is_set() and self._generation == generation
 
     # ---- thread methods --------------------------------------------------------------
 
@@ -778,6 +1352,8 @@ class SyncManager:
         running: Event,
         startup_completed: Event,
         autostart: Event,
+        generation: int | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """
         Worker to sync changes of remote Dropbox with local folder.
@@ -785,29 +1361,41 @@ class SyncManager:
         :param running: Event to shut down local file event handler and worker threads.
         :param startup_completed: Set when startup sync is completed.
         :param autostart: Set when syncing should automatically resume on connection.
+        :param generation: Worker generation identifier.
+        :param cancel_event: Generation-scoped cancellation event.
         """
+        gen = self._generation if generation is None else generation
+        cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
-        while running.is_set():
-            with self._handle_sync_thread_errors(running, autostart):
-                has_changes = self.sync.wait_for_remote_changes(self.sync.remote_cursor)
+        with self.sync.bind_cancel_event(cancel):
+            while self._is_current_generation(gen, running):
+                with self._handle_sync_thread_errors(running, autostart, gen):
+                    has_changes = self.sync.wait_for_remote_changes(
+                        self.sync.remote_cursor
+                    )
 
-                # Check for root namespace updates. Don't apply any remote
-                # changes in case of a changed root path.
-                if self.check_and_update_path_root():
-                    return
+                    if not self._is_current_generation(gen, running):
+                        return
 
-                if not running.is_set():
-                    return
+                    # Check for root namespace updates. Don't apply any remote
+                    # changes in case of a changed root path.
+                    if self.check_and_update_path_root(expected_generation=gen):
+                        return
 
-                self.sync.ensure_dropbox_folder_present()
+                    if not self._is_current_generation(gen, running):
+                        return
 
-                if has_changes:
-                    self._logger.info(SYNCING)
-                    self.sync.download_sync_cycle()
-                    self._logger.info(IDLE)
+                    self.sync.ensure_dropbox_folder_present()
 
-                    self.sync.client.get_space_usage()
+                    if has_changes:
+                        self._logger.info(SYNCING)
+                        self.sync.download_sync_cycle()
+                        self._logger.info(IDLE)
+
+                        if not self._is_current_generation(gen, running):
+                            return
+                        self.sync.client.get_space_usage()
 
         _free_memory()
 
@@ -816,6 +1404,8 @@ class SyncManager:
         running: Event,
         startup_completed: Event,
         autostart: Event,
+        generation: int | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """
         Worker to download items which have been newly included in sync.
@@ -823,24 +1413,32 @@ class SyncManager:
         :param running: Event to shut down local file event handler and worker threads.
         :param startup_completed: Set when startup sync is completed.
         :param autostart: Set when syncing should automatically resume on connection.
+        :param generation: Worker generation identifier.
+        :param cancel_event: Generation-scoped cancellation event.
         """
+        gen = self._generation if generation is None else generation
+        cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
-        while running.is_set():
-            with self._handle_sync_thread_errors(running, autostart):
-                try:
-                    dbx_path_lower = self.download_queue.get(timeout=40)
-                except Empty:
-                    continue
+        with self.sync.bind_cancel_event(cancel):
+            while self._is_current_generation(gen, running):
+                with self._handle_sync_thread_errors(running, autostart, gen):
+                    try:
+                        dbx_path_lower = self.download_queue.get(timeout=2)
+                    except Empty:
+                        continue
 
-                if not running.is_set():
-                    self.download_queue.put(dbx_path_lower)
-                    return
+                    if not self._is_current_generation(gen, running):
+                        self.download_queue.put(dbx_path_lower)
+                        return
 
-                with self.sync.sync_lock:
-                    self.sync.get_remote_item(dbx_path_lower)
-                    self.download_queue.task_done(dbx_path_lower)
-                    self._logger.info(IDLE)
+                    with self.sync.sync_lock:
+                        if not self._is_current_generation(gen, running):
+                            self.download_queue.put(dbx_path_lower)
+                            return
+                        self.sync.get_remote_item(dbx_path_lower)
+                        self.download_queue.task_done(dbx_path_lower)
+                        self._logger.info(IDLE)
 
         _free_memory()
 
@@ -849,6 +1447,8 @@ class SyncManager:
         running: Event,
         startup_completed: Event,
         autostart: Event,
+        generation: int | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """
         Worker to sync local changes to remote Dropbox.
@@ -856,22 +1456,27 @@ class SyncManager:
         :param running: Event to shut down local file event handler and worker threads.
         :param startup_completed: Set when startup sync is completed.
         :param autostart: Set when syncing should automatically resume on connection.
+        :param generation: Worker generation identifier.
+        :param cancel_event: Generation-scoped cancellation event.
         """
+        gen = self._generation if generation is None else generation
+        cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
-        while running.is_set():
-            with self._handle_sync_thread_errors(running, autostart):
-                has_changes = self.sync.wait_for_local_changes()
+        with self.sync.bind_cancel_event(cancel):
+            while self._is_current_generation(gen, running):
+                with self._handle_sync_thread_errors(running, autostart, gen):
+                    has_changes = self.sync.wait_for_local_changes()
 
-                if not running.is_set():
-                    return
+                    if not self._is_current_generation(gen, running):
+                        return
 
-                self.sync.ensure_dropbox_folder_present()
+                    self.sync.ensure_dropbox_folder_present()
 
-                if has_changes:
-                    self._logger.info(SYNCING)
-                    self.sync.upload_sync_cycle()
-                    self._logger.info(IDLE)
+                    if has_changes:
+                        self._logger.info(SYNCING)
+                        self.sync.upload_sync_cycle()
+                        self._logger.info(IDLE)
 
         _free_memory()
 
@@ -880,6 +1485,9 @@ class SyncManager:
         running: Event,
         startup_completed: Event,
         autostart: Event,
+        generation: int | None = None,
+        cancel_event: Event | None = None,
+        preflight_event: Event | None = None,
     ) -> None:
         """
         Worker to sync local changes to remote Dropbox.
@@ -887,85 +1495,144 @@ class SyncManager:
         :param running: Event to shut down local file event handler and worker threads.
         :param startup_completed: Set when startup sync is completed.
         :param autostart: Set when syncing should automatically resume on connection.
+        :param generation: Worker generation identifier.
+        :param cancel_event: Generation-scoped cancellation event.
+        :param preflight_event: Generation-owned preflight completion event.
         """
-        with self._handle_sync_thread_errors(running, autostart):
-            # Fail early if Dropbox folder disappeared.
-            self.sync.ensure_dropbox_folder_present()
+        gen = self._generation if generation is None else generation
+        cancel = self._cancel_event if cancel_event is None else cancel_event
+        own_preflight = (
+            self.startup_preflight_completed
+            if preflight_event is None
+            else preflight_event
+        )
+        try:
+            with self.sync.bind_cancel_event(cancel):
+                with self._handle_sync_thread_errors(running, autostart, gen):
+                    if not self._is_current_generation(gen, running):
+                        startup_completed.set()
+                        return
 
-            # Reload mignore rules.
-            self.sync.load_mignore_file()
+                    # Fail early if Dropbox folder disappeared.
+                    self.sync.ensure_dropbox_folder_present()
 
-            self.sync.client.get_space_usage()
+                    # Reload mignore rules.
+                    self.sync.load_mignore_file()
 
-            # Update path root and migrate local folders. This is required when a user
-            # joins or leaves a team and their root namespace changes.
-            self.check_and_update_path_root()
+                    self.sync.client.get_space_usage()
 
-            if not running.is_set():
-                startup_completed.set()
-                return
+                    if not self._is_current_generation(gen, running):
+                        startup_completed.set()
+                        return
 
-            # Retry failed downloads.
-            if len(self.sync.download_errors) > 0:
-                self._logger.info("Retrying failed syncs...")
+                    # Update path root and migrate local folders. This is required when a
+                    # user joins or leaves a team and their root namespace changes.
+                    if self.check_and_update_path_root(expected_generation=gen):
+                        startup_completed.set()
+                        return
 
-            for error in list(self.sync.download_errors):
-                self.sync.get_remote_item(error.dbx_path_lower)
+                    with self._lock:
+                        if self._is_current_generation(gen, running):
+                            self._preflight_succeeded = True
+                            self._preflight_generation = gen
+                            own_preflight.set()
+                        else:
+                            startup_completed.set()
+                            return
 
-            # Resume interrupted downloads.
-            if self.download_queue.qsize() > 0:
-                self._logger.info("Resuming interrupted syncs...")
+                    # Retry failed downloads.
+                    if len(self.sync.download_errors) > 0:
+                        self._logger.info("Retrying failed syncs...")
 
-            while self.download_queue.has_pending():
-                dbx_path = self.download_queue.get()
-                self.sync.get_remote_item(dbx_path)
-                self.download_queue.task_done(dbx_path)
+                    for error in list(self.sync.download_errors):
+                        if not self._is_current_generation(gen, running):
+                            startup_completed.set()
+                            return
+                        self.sync.get_remote_item(error.dbx_path_lower)
 
-            if not running.is_set():
-                startup_completed.set()
-                return
+                    # Resume interrupted downloads.
+                    if self.download_queue.qsize() > 0:
+                        self._logger.info("Resuming interrupted syncs...")
 
-            self.sync.download_sync_cycle()
+                    while self.download_queue.has_pending():
+                        if not self._is_current_generation(gen, running):
+                            startup_completed.set()
+                            return
+                        dbx_path = self.download_queue.get()
+                        self.sync.get_remote_item(dbx_path)
+                        self.download_queue.task_done(dbx_path)
 
-            if not running.is_set():
-                startup_completed.set()
-                return
+                    if not self._is_current_generation(gen, running):
+                        startup_completed.set()
+                        return
 
-            if self._conf.get("sync", "upload"):
-                self.sync.upload_local_changes_while_inactive()
+                    self.sync.download_sync_cycle()
 
-            self._logger.info(IDLE)
+                    if not self._is_current_generation(gen, running):
+                        startup_completed.set()
+                        return
 
-        startup_completed.set()
-        _free_memory()
+                    if self._conf.get("sync", "upload"):
+                        self.sync.upload_local_changes_while_inactive()
+
+                    if not self._is_current_generation(gen, running):
+                        startup_completed.set()
+                        return
+
+                    self._logger.info(IDLE)
+        finally:
+            own_preflight.set()
+            startup_completed.set()
+            _free_memory()
 
     # ---- utilities -------------------------------------------------------------------
 
     @contextmanager
     def _handle_sync_thread_errors(
-        self, running: Event, autostart: Event
+        self, running: Event, autostart: Event, generation: int | None = None
     ) -> Iterator[None]:
+        gen = self._generation if generation is None else generation
         try:
             yield
         except CancelledError:
             # Shutdown will be handled externally.
             running.clear()
         except (DropboxConnectionError, DropboxServerError):
+            if (
+                self._stop_internal(
+                    expected_generation=gen,
+                    set_autostart=True,
+                    log_paused=True,
+                    always_cancel=True,
+                )
+                is None
+            ):
+                self._logger.debug("Ignoring connection error from obsolete worker")
+                return
             self._logger.debug("Connection error", exc_info=True)
             self._logger.info(DISCONNECTED)
-            self.stop()
-            self.autostart.set()
             self._logger.info(CONNECTING)
         except PathRootError:
+            if self._generation != gen:
+                self._logger.debug("Ignoring path root error from obsolete worker")
+                return
             self._logger.debug("API call failed due to path root error", exc_info=True)
-            self.check_and_update_path_root()
+            self.check_and_update_path_root(expected_generation=gen)
         except Exception as err:
+            with self._lock:
+                if self._generation != gen:
+                    self._logger.debug("Ignoring error from obsolete worker: %r", err)
+                    return
             title = getattr(err, "title", "Unexpected error")
             message = getattr(err, "message", "Please restart to continue syncing")
             self._logger.error(title, exc_info=True)
             if self.desktop_notifier:
                 self.desktop_notifier.notify(title, message, level=notify.ERROR)
-            self.stop()
+            self._stop_internal(
+                expected_generation=gen,
+                log_paused=True,
+                always_cancel=True,
+            )
 
     def __del__(self) -> None:
         try:

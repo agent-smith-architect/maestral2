@@ -23,7 +23,7 @@ jobs:
           python -m pip install -U .[lint]
       - name: ruff
         run: |
-          ruff check src tests
+          ruff check src tests macos/menubar
       - name: mypy
         run: |
           mypy --python-version ${{ matrix.python-version }} src/maestral

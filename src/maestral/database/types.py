@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import os
 from enum import Enum
-from typing import Generic, Iterable, TypeVar, cast
+from typing import Generic, TypeVar, cast
+from collections.abc import Iterable
 
 T = TypeVar("T")
 ST = TypeVar("ST")

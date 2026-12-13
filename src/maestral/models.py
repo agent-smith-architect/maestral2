@@ -12,7 +12,7 @@ import enum
 # system imports
 import os
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # external imports
 from watchdog.events import (
@@ -408,7 +408,9 @@ class SyncEvent(Model):
             stat = None
 
         try:
-            content_hash = sync_engine.get_local_hash(to_path)
+            content_hash = sync_engine.get_local_hash(
+                to_path, ignore_cache=(event.event_type == EVENT_TYPE_MODIFIED)
+            )
         except SyncError:
             content_hash = None
 
@@ -544,7 +546,7 @@ class HashCacheEntry(Model):
     inode = NonNullColumn(SqlLargeInt(), primary_key=True)
     """The inode of the item."""
 
-    local_path = NonNullColumn(SqlPath())
+    local_path = NonNullColumn(SqlPath(), index=True)
     """The local path of the item."""
 
     hash_str = Column(SqlString())
@@ -552,9 +554,20 @@ class HashCacheEntry(Model):
 
     mtime = Column(SqlFloat())
     """
-    The mtime of the item just before the hash was computed. When the current mtime is
-    newer, the hash will need to be recalculated.
+    The mtime of the item just before the hash was computed. Retained for compatibility.
     """
+
+    device = Column(SqlLargeInt())
+    """The device ID (``st_dev``) of the item."""
+
+    size = Column(SqlLargeInt())
+    """The byte size (``st_size``) of the item when hashed."""
+
+    mtime_ns = Column(SqlLargeInt())
+    """The nanosecond mtime (``st_mtime_ns``) of the item when hashed."""
+
+    ctime_ns = Column(SqlLargeInt())
+    """The nanosecond ctime (``st_ctime_ns``) of the item when hashed."""
 
 
 class SyncErrorEntry(Model):
@@ -562,8 +575,9 @@ class SyncErrorEntry(Model):
 
     __tablename__ = "sync_errors"
 
+    error_key = Column(SqlPath(), primary_key=True)
     dbx_path = NonNullColumn(SqlPath())
-    dbx_path_lower = NonNullColumn(SqlPath(), primary_key=True)
+    dbx_path_lower = NonNullColumn(SqlPath(), index=True)
     dbx_path_from = Column(SqlPath())
     dbx_path_from_lower = Column(SqlPath())
     local_path = NonNullColumn(SqlPath())
@@ -572,3 +586,16 @@ class SyncErrorEntry(Model):
     title = Column(SqlString())
     message = Column(SqlString())
     type = Column(SqlString())
+
+    def __init__(self, **kwargs: Any) -> None:
+        if "error_key" not in kwargs or kwargs["error_key"] is None:
+            direction = kwargs.get("direction")
+            dbx_path_lower = kwargs.get("dbx_path_lower")
+            if direction is not None and dbx_path_lower is not None:
+                dir_val = (
+                    direction.value
+                    if isinstance(direction, SyncDirection)
+                    else str(direction).lower()
+                )
+                kwargs["error_key"] = f"{dir_val}:{dbx_path_lower}"
+        super().__init__(**kwargs)

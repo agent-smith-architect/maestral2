@@ -5,6 +5,7 @@ This module is responsible for authorization and token store in the system keyri
 from __future__ import annotations
 
 # system imports
+import os
 from threading import RLock
 
 import keyring.backends
@@ -205,32 +206,152 @@ class CredentialStorage:
             self._token = token
             self._loaded = True
 
-    def save_creds(self, account_id: str, token: str) -> None:
+    def save_creds(
+        self,
+        account_id: str,
+        token: str,
+        *,
+        allow_plaintext_fallback: bool = False,
+    ) -> None:
         """
-        Saves the auth token to system keyring. Falls back to plain text storage if the
-        user denies access to keyring.
+        Saves the auth token to the configured or best available system keyring.
+
+        Refuses to silently downgrade a locked or failing secure keyring to plain-text
+        storage unless ``allow_plaintext_fallback=True`` or the
+        ``MAESTRAL_ALLOW_PLAINTEXT_KEYRING=1`` environment opt-in is set. Existing
+        profiles explicitly configured to use ``PlaintextKeyring`` continue to work.
 
         :param account_id: The account ID.
         :param token: The access token.
+        :param allow_plaintext_fallback: Explicitly allow falling back to plain-text
+            storage if the secure keyring cannot be accessed or none is available.
+        :raises KeyringAccessError: if the keyring cannot be accessed and plain-text
+            fallback was not explicitly enabled.
         """
+        plaintext_opt_in = (
+            allow_plaintext_fallback
+            or os.environ.get("MAESTRAL_ALLOW_PLAINTEXT_KEYRING") == "1"
+        )
+
         with self._lock:
+            explicit_backend = self._keyring is not None
             if self._keyring:
                 keyring = self._keyring
             else:
                 keyring = self._best_keyring_backend()
 
+            if (
+                isinstance(keyring, keyrings.alt.file.PlaintextKeyring)
+                and not explicit_backend
+                and not plaintext_opt_in
+            ):
+                title = "No secure system keyring available"
+                msg = (
+                    "Refusing to store credentials in plain text without explicit "
+                    "opt-in. Configure a system keyring, call "
+                    "set_keyring_backend(PlaintextKeyring()), or set "
+                    "MAESTRAL_ALLOW_PLAINTEXT_KEYRING=1."
+                )
+                exc = KeyringAccessError(title, msg)
+                self._logger.error(title, exc_info=exc_info_tuple(exc))
+                raise exc
+
             accessor = self._get_accessor(account_id)
+            prev_keyring = self._keyring
+            prev_keyring_conf = self._conf.get("auth", "keyring")
+            prev_account_id = self._conf.get("auth", "account_id")
+
+            def _snapshot_and_write(target_keyring: KeyringBackend) -> str | None:
+                # Snapshot the exact previous credential before writing so we never
+                # confuse an unreadable backend with an absent credential on rollback.
+                prev_token = target_keyring.get_password("Maestral", accessor)
+                target_keyring.set_password("Maestral", accessor, token)
+                return prev_token
+
+            def _save_to_plaintext_fallback() -> tuple[KeyringBackend, str | None]:
+                fallback = keyrings.alt.file.PlaintextKeyring()
+                try:
+                    prev_token = _snapshot_and_write(fallback)
+                except Exception as fallback_err:
+                    title = "Could not save auth token"
+                    detail = str(fallback_err) or type(fallback_err).__name__
+                    new_exc = KeyringAccessError(title, detail)
+                    self._logger.error(title, exc_info=exc_info_tuple(new_exc))
+                    raise new_exc from fallback_err
+                return fallback, prev_token
 
             try:
-                keyring.set_password("Maestral", accessor, token)
+                prev_stored_token = _snapshot_and_write(keyring)
+            except (KeyringLocked, InitError) as err:
+                if not plaintext_opt_in or isinstance(
+                    keyring, keyrings.alt.file.PlaintextKeyring
+                ):
+                    title = "Could not save auth token"
+                    msg = (
+                        f"{keyring.name} is locked or unavailable. Please unlock the "
+                        "keyring and try again, or explicitly opt into plain-text "
+                        "storage."
+                    )
+                    new_exc = KeyringAccessError(title, msg)
+                    self._logger.error(title, exc_info=exc_info_tuple(new_exc))
+                    raise new_exc from err
+                keyring, prev_stored_token = _save_to_plaintext_fallback()
+            except Exception as err:
+                is_unavailable_secret_service = (
+                    err.__class__.__name__ == "SecretServiceNotAvailableException"
+                )
+                if (
+                    is_unavailable_secret_service
+                    and plaintext_opt_in
+                    and not isinstance(keyring, keyrings.alt.file.PlaintextKeyring)
+                ):
+                    keyring, prev_stored_token = _save_to_plaintext_fallback()
+                else:
+                    title = "Could not save auth token"
+                    detail = str(err) or type(err).__name__
+                    new_exc = KeyringAccessError(title, detail)
+                    self._logger.error(title, exc_info=exc_info_tuple(new_exc))
+                    raise new_exc from err
+
+            if isinstance(keyring, keyrings.alt.file.PlaintextKeyring):
+                try:
+                    os.chmod(keyring.file_path, 0o600)
+                except OSError:
+                    pass
+
+            try:
+                self._conf.set_many(
+                    [
+                        (
+                            "auth",
+                            "keyring",
+                            f"{keyring.__class__.__module__}.{keyring.__class__.__name__}",
+                        ),
+                        ("auth", "account_id", account_id),
+                    ]
+                )
+                self._keyring = keyring
             except Exception:
-                # switch to plain text keyring if we cannot access preferred backend
-                keyring = keyrings.alt.file.PlaintextKeyring()
-                keyring.set_password("Maestral", accessor, token)
-
-            self.set_keyring_backend(keyring)
-
-            self._conf.set("auth", "account_id", account_id)
+                # Compensate backend credential write so partial config-save failure
+                # never strands a new token in the keyring.
+                try:
+                    if prev_stored_token is not None:
+                        keyring.set_password("Maestral", accessor, prev_stored_token)
+                    else:
+                        keyring.delete_password("Maestral", accessor)
+                except Exception:
+                    pass
+                self._keyring = prev_keyring
+                try:
+                    self._conf.set_many(
+                        [
+                            ("auth", "keyring", prev_keyring_conf),
+                            ("auth", "account_id", prev_account_id),
+                        ]
+                    )
+                except Exception:
+                    pass
+                raise
 
             self._token = token
             self._loaded = True

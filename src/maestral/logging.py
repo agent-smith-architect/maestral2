@@ -9,7 +9,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, InvalidStateError
 from logging.handlers import RotatingFileHandler
-from typing import Sequence
+from collections.abc import Sequence
 
 from .config import MaestralConfig
 from .utils import sanitize_string

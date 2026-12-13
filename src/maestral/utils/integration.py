@@ -11,7 +11,6 @@ import resource
 import socket
 import time
 from pathlib import Path
-from typing import Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import requests
@@ -30,7 +29,7 @@ CPU_CORE_COUNT = os.cpu_count() or 1  # os.cpu_count can return None
 LINUX_POWER_SUPPLY_PATH = "/sys/class/power_supply"
 
 
-def cat(*paths: "os.PathLike[str]") -> Union[bytes, None]:
+def cat(*paths: "os.PathLike[str]") -> bytes | None:
     """
     Attempts to read the content of multiple files which may not exist. Returns the
     content of the first file which can be read. If none of them can be read return
@@ -46,7 +45,7 @@ def cat(*paths: "os.PathLike[str]") -> Union[bytes, None]:
     return None
 
 
-def get_inotify_limits() -> Tuple[int, int, int]:
+def get_inotify_limits() -> tuple[int, int, int]:
     """
     Returns the current inotify limit settings as tuple.
 
@@ -110,7 +109,7 @@ def cpu_usage_percent(interval: float = 0.1) -> float:
 
 
 def check_connection(
-    hostname: str, timeout: int = 2, logger: Optional[logging.Logger] = None
+    hostname: str, timeout: int = 2, logger: logging.Logger | None = None
 ) -> bool:
     """
     A low latency check for an internet connection.

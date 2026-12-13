@@ -6,7 +6,8 @@ queries.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator, Sequence
 
 from .types import SqlPath
 
@@ -54,10 +55,22 @@ class PathTreeQuery(Query):
             raise ValueError("Only accepts columns with type SqlPath")
 
         self.column = column
-        self.file_blob = os.fsencode(path)
-        self.dir_blob = os.path.join(self.file_blob, b"")
+        canonical_path = "/" if path.rstrip("/") == "" and path.startswith("/") else path.rstrip("/")
+        self.file_blob = os.fsencode(canonical_path)
+        self.dir_blob = b"/" if self.file_blob == b"/" else os.path.join(self.file_blob, b"")
 
     def clause(self) -> tuple[str, Sequence[Any]]:
+        if self.dir_blob.endswith(b"/"):
+            # All BLOBs with prefix `dir_blob` (ending in 0x2f '/') fall strictly in
+            # [dir_blob, dir_blob[:-1] + b'0'), enabling SQLite B-tree range index scans.
+            upper_blob = self.dir_blob[:-1] + b"0"
+            query_part = (
+                f"({self.column.name} = ? OR "
+                f"({self.column.name} >= ? AND {self.column.name} < ?))"
+            )
+            args: tuple[Any, ...] = (self.file_blob, self.dir_blob, upper_blob)
+            return query_part, args
+
         query_part = f"({self.column.name} = ? OR substr({self.column.name}, 1, ?) = ?)"
         args = (self.file_blob, len(self.dir_blob), self.dir_blob)
 

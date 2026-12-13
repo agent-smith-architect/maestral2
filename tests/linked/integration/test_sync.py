@@ -8,7 +8,8 @@ import sys
 import time
 import timeit
 from datetime import datetime, timezone
-from typing import Mapping, TypeVar, Union, cast
+from typing import TypeVar, cast
+from collections.abc import Mapping
 
 import pytest
 from dropbox import files
@@ -45,7 +46,7 @@ from maestral.utils.path import (
 )
 
 # mypy cannot yet check recursive type definitions...
-DirTreeType = Mapping[str, Union[str, Mapping[str, Union[str, Mapping[str, str]]]]]
+DirTreeType = Mapping[str, str | Mapping[str, str | Mapping[str, str]]]
 T = TypeVar("T", dict, DirTreeType)
 
 if not ("DROPBOX_ACCESS_TOKEN" in os.environ or "DROPBOX_REFRESH_TOKEN" in os.environ):

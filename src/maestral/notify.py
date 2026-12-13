@@ -10,9 +10,11 @@ import asyncio
 
 # system imports
 import logging
+import threading
 import time
 from asyncio import AbstractEventLoop
-from typing import Any, Callable, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 # external imports
 from desktop_notifier import Button, DesktopNotifier, Icon, Urgency
@@ -34,10 +36,21 @@ __all__ = [
 logger = logging.getLogger("desktop_notifier")
 logger.setLevel(logging.ERROR)
 
-_desktop_notifier = DesktopNotifier(
-    app_name=APP_NAME,
-    app_icon=Icon(path=APP_ICON_PATH),
-)
+_desktop_notifier: DesktopNotifier | None = None
+_desktop_notifier_lock = threading.Lock()
+
+
+def _get_desktop_notifier() -> DesktopNotifier:
+    """Lazily initializes the shared DesktopNotifier on first actual send."""
+    global _desktop_notifier
+    if _desktop_notifier is None:
+        with _desktop_notifier_lock:
+            if _desktop_notifier is None:
+                _desktop_notifier = DesktopNotifier(
+                    app_name=APP_NAME,
+                    app_icon=Icon(path=APP_ICON_PATH),
+                )
+    return _desktop_notifier
 
 
 NONE = 100
@@ -160,12 +173,14 @@ class MaestralDesktopNotifier:
         else:
             buttons = []
 
-        coro = _desktop_notifier.send(
-            title=title,
-            message=message,
-            urgency=urgency,
-            on_clicked=on_click,
-            buttons=buttons,
-        )
+        async def _send() -> None:
+            notifier = _get_desktop_notifier()
+            await notifier.send(
+                title=title,
+                message=message,
+                urgency=urgency,
+                on_clicked=on_click,
+                buttons=buttons,
+            )
 
-        asyncio.run_coroutine_threadsafe(coro, self._loop)
+        asyncio.run_coroutine_threadsafe(_send(), self._loop)

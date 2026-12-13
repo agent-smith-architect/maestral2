@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import errno
 import gc
 import logging
 import mimetypes
@@ -16,14 +17,15 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import uuid
 from asyncio import AbstractEventLoop, Future
 from datetime import datetime, timezone
-from typing import Any, Collection, Iterator, Sequence
+from typing import Any
+from collections.abc import Collection, Iterator, Sequence
 
 # external imports
 import requests
 from packaging.version import Version
-from watchdog.events import DirDeletedEvent, FileDeletedEvent
 
 try:
     from systemd import journal
@@ -46,6 +48,7 @@ from .constants import (
 )
 from .core import (
     FileMetadata,
+    FolderMetadata,
     FullAccount,
     LinkAccessLevel,
     LinkAudience,
@@ -81,12 +84,12 @@ from .sync import SyncDirection, SyncEngine, pf_repr
 from .utils import get_newer_version
 from .utils.appdirs import get_cache_path, get_data_path
 from .utils.path import (
-    delete,
+    get_inode_identity,
     is_child,
     is_equal_or_child,
-    isdir,
+    is_supported_item_mode,
     normalize,
-    to_existing_unnormalized_path,
+    rename_noreplace,
 )
 
 __all__ = ["Maestral"]
@@ -435,40 +438,116 @@ class Maestral:
     def excluded_items(self, items: Collection[str]) -> None:
         """Setter: excluded_items"""
         excluded_items = self.sync.clean_excluded_items_list(items)
-        old_excluded_items = self.excluded_items
 
-        added_excluded_items = excluded_items - old_excluded_items
-        added_included_items = old_excluded_items - excluded_items
-
-        has_changes = len(added_excluded_items) > 0 or len(added_included_items) > 0
-
-        if has_changes:
-            if self.sync.sync_lock.acquire(blocking=False):
-                try:
-                    self.sync.excluded_items = excluded_items
-
-                    if self.pending_first_download:
-                        return
-
-                    # Apply changes.
-                    for path in added_excluded_items:
-                        self._logger.info("Excluded %s", path)
-                        self._remove_after_excluded(path)
-
-                    for path in added_included_items:
-                        if not self.sync.is_excluded_by_user(path):
-                            self._logger.info("Included %s", path)
-                            self.manager.download_queue.put(path)
-
-                    self._logger.info(IDLE)
-
-                finally:
-                    self.sync.sync_lock.release()
-
-            else:
-                raise BusyError(
-                    "Cannot set excluded items", "Please try again when idle."
+        if not self.sync.sync_lock.acquire(blocking=False):
+            # Allow idempotent no-op assignment when nothing actually differs.
+            old_snapshot = self.excluded_items
+            if excluded_items == old_snapshot and (
+                self.pending_first_download
+                or not self.dropbox_path
+                or not any(
+                    self.sync.has_pending_excluded_cleanup_for(p) for p in old_snapshot
                 )
+            ):
+                return
+            raise BusyError(
+                "Cannot set excluded items", "Please try again when idle."
+            )
+
+        try:
+            self.sync.ensure_relocation_reconciled()
+            old_excluded_items = self.excluded_items
+            added_excluded_items = excluded_items - old_excluded_items
+            added_included_items = old_excluded_items - excluded_items
+            retry_excluded_items = (
+                set()
+                if self.pending_first_download or not self.dropbox_path
+                else {
+                    path
+                    for path in (excluded_items & old_excluded_items)
+                    if self.sync.has_pending_excluded_cleanup_for(path)
+                }
+            )
+            has_changes = (
+                len(added_excluded_items) > 0
+                or len(added_included_items) > 0
+                or len(retry_excluded_items) > 0
+            )
+            if not has_changes:
+                return
+
+            if self.pending_first_download:
+                self.sync.excluded_items = excluded_items
+                self.sync.update_pending_exclusions_for_include(
+                    excluded_items, added_included_items
+                )
+                return
+
+            already_covered = (
+                old_excluded_items | self.sync.pending_excluded_deletion_paths()
+            )
+            fresh_excluded_items = {
+                path
+                for path in added_excluded_items
+                if not any(is_equal_or_child(path, cov) for cov in already_covered)
+            }
+            # Validate every newly excluded local target BEFORE committing config.
+            new_resolved: list[tuple[str, str | None]] = [
+                (path, self._resolve_excluded_local_target(path))
+                for path in fresh_excluded_items
+            ]
+
+            pre_markers: dict[str, str] = {}
+            if new_resolved:
+                try:
+                    for path, norm_local in new_resolved:
+                        if norm_local is not None and osp.lexists(norm_local):
+                            pre_markers[path] = (
+                                self.sync.register_pending_excluded_deletion(
+                                    path, norm_local
+                                )
+                            )
+                except Exception:
+                    for raw_m in pre_markers.values():
+                        try:
+                            self.sync.discard_pending_excluded_deletion(raw_m)
+                        except Exception:
+                            pass
+                    raise
+
+            try:
+                self.sync.excluded_items = excluded_items
+            except Exception:
+                for raw_m in pre_markers.values():
+                    try:
+                        self.sync.discard_pending_excluded_deletion(raw_m)
+                    except Exception:
+                        pass
+                raise
+            self.sync.update_pending_exclusions_for_include(
+                excluded_items, added_included_items
+            )
+
+            for path in added_included_items:
+                if not self.sync.is_excluded_by_user(path):
+                    self._logger.info("Included %s", path)
+                    self.manager.download_queue.put(path)
+
+            for path, norm_local in new_resolved:
+                self._remove_after_excluded(
+                    path,
+                    norm_local=norm_local,
+                    existing_marker=pre_markers.get(path),
+                )
+                self._logger.info("Excluded %s", path)
+
+            for path in retry_excluded_items:
+                self.sync.resume_pending_excluded_deletions(only_path=path, raise_on_error=True)
+                self._logger.info("Excluded %s", path)
+
+            self._logger.info(IDLE)
+        finally:
+            self.sync.sync_lock.release()
 
     @property
     def log_level(self) -> int:
@@ -1112,6 +1191,10 @@ class Maestral:
 
         self.manager.start()
 
+    def wait_for_startup_preflight(self, timeout: float = 30.0) -> bool:
+        """Waits for startup preflight checks (Dropbox folder, space, path-root guard)."""
+        return self.manager.wait_for_startup_preflight(timeout=timeout)
+
     def stop_sync(self) -> None:
         """
         Stops all syncing threads if running. Call :meth:`start_sync` to restart
@@ -1147,51 +1230,123 @@ class Maestral:
         self._check_linked()
         self._check_dropbox_dir()
 
-        dbx_paths_lower = {normalize(p.rstrip("/")) for p in dbx_paths}
+        dbx_paths_lower = {
+            self.sync.validate_excluded_path(p) for p in dbx_paths
+        }
 
-        # ---- input cleanup -----------------------------------------------------------
-        excluded_items_old = self.sync.excluded_items
-        excluded_items_new = self.sync.clean_excluded_items_list(
-            excluded_items_old | dbx_paths_lower
-        )
-
-        excluded_items_added = excluded_items_new - excluded_items_old
-
-        if len(excluded_items_added) == 0:
-            return
-
-        # ---- apply changes -----------------------------------------------------------
-        if self.sync.sync_lock.acquire(blocking=False):
-            try:
-                self.sync.excluded_items = excluded_items_new
-
-                for dbx_path_lower in excluded_items_added:
-                    self._remove_after_excluded(dbx_path_lower)
-                    self._logger.info("Excluded %s", dbx_path_lower)
-
-                self._logger.info(IDLE)
-            finally:
-                self.sync.sync_lock.release()
-
-        else:
+        # ---- apply changes under sync_lock to prevent lost concurrent updates --------
+        if not self.sync.sync_lock.acquire(blocking=False):
+            old_snapshot = self.sync.excluded_items
+            new_snapshot = self.sync.clean_excluded_items_list(
+                old_snapshot | dbx_paths_lower
+            )
+            if new_snapshot == old_snapshot and not any(
+                self.sync.has_pending_excluded_cleanup_for(p) for p in dbx_paths_lower
+            ):
+                return
             raise BusyError("Cannot add excluded items", "Please try again when idle.")
 
-    def _remove_after_excluded(self, dbx_path_lower: str) -> None:
-        # Perform housekeeping.
-        self.sync.remove_node_from_index(dbx_path_lower)
-        self.sync.clear_sync_errors_for_path(dbx_path_lower, recursive=True)
-
-        # Remove item from local drive.
-        local_path_uncased = f"{self.dropbox_path}{dbx_path_lower}"
-
         try:
-            local_path = to_existing_unnormalized_path(local_path_uncased)
-        except FileNotFoundError:
-            return
+            self.sync.ensure_relocation_reconciled()
+            excluded_items_old = self.sync.excluded_items
+            excluded_items_new = self.sync.clean_excluded_items_list(
+                excluded_items_old | dbx_paths_lower
+            )
 
-        event_cls = DirDeletedEvent if isdir(local_path) else FileDeletedEvent
-        with self.manager.sync.fs_events.ignore(event_cls(local_path)):
-            delete(local_path)
+            excluded_items_added = excluded_items_new - excluded_items_old
+            retry_cleanup_paths = {
+                p
+                for p in dbx_paths_lower
+                if p not in excluded_items_added
+                and self.sync.has_pending_excluded_cleanup_for(p)
+            }
+            cleanup_paths = excluded_items_added | retry_cleanup_paths
+
+            if len(cleanup_paths) == 0:
+                return
+
+            already_covered = (
+                excluded_items_old | self.sync.pending_excluded_deletion_paths()
+            )
+            fresh_excluded_added = {
+                p
+                for p in excluded_items_added
+                if not any(is_equal_or_child(p, cov) for cov in already_covered)
+            }
+            for p in excluded_items_added - fresh_excluded_added:
+                if self.sync.has_pending_excluded_cleanup_for(p):
+                    retry_cleanup_paths.add(p)
+
+            # Validate every newly excluded local path BEFORE committing config.
+            new_resolved: list[tuple[str, str | None]] = [
+                (
+                    dbx_path_lower,
+                    self._resolve_excluded_local_target(dbx_path_lower),
+                )
+                for dbx_path_lower in fresh_excluded_added
+            ]
+
+            pre_markers: dict[str, str] = {}
+            if new_resolved:
+                try:
+                    for path, norm_local in new_resolved:
+                        if norm_local is not None and osp.lexists(norm_local):
+                            pre_markers[path] = (
+                                self.sync.register_pending_excluded_deletion(
+                                    path, norm_local
+                                )
+                            )
+                except Exception:
+                    for raw_m in pre_markers.values():
+                        try:
+                            self.sync.discard_pending_excluded_deletion(raw_m)
+                        except Exception:
+                            pass
+                    raise
+
+            if excluded_items_new != excluded_items_old:
+                try:
+                    self.sync.excluded_items = excluded_items_new
+                except Exception:
+                    for raw_m in pre_markers.values():
+                        try:
+                            self.sync.discard_pending_excluded_deletion(raw_m)
+                        except Exception:
+                            pass
+                    raise
+
+            for path, norm_local in new_resolved:
+                self._remove_after_excluded(
+                    path,
+                    norm_local=norm_local,
+                    existing_marker=pre_markers.get(path),
+                )
+                self._logger.info("Excluded %s", path)
+
+            for path in retry_cleanup_paths:
+                self.sync.resume_pending_excluded_deletions(only_path=path, raise_on_error=True)
+                self._logger.info("Excluded %s", path)
+
+            self._logger.info(IDLE)
+        finally:
+            self.sync.sync_lock.release()
+
+    def _resolve_excluded_local_target(self, dbx_path_lower: str) -> str | None:
+        return self.sync.resolve_excluded_local_target(dbx_path_lower)
+
+    def _remove_after_excluded(
+        self,
+        dbx_path_lower: str,
+        *,
+        norm_local: str | None = None,
+        existing_marker: str | None = None,
+    ) -> None:
+        self.sync.remove_excluded_local_path(
+            dbx_path_lower,
+            norm_local=norm_local,
+            existing_marker=existing_marker,
+            raise_on_error=True,
+        )
 
     def include_items(self, *dbx_paths: str) -> None:
         """
@@ -1220,51 +1375,164 @@ class Maestral:
 
         dbx_paths_lower = {normalize(p.rstrip("/")) for p in dbx_paths}
 
-        # ---- input validation --------------------------------------------------------
-        excluded_items = self.sync.excluded_items
-        newly_included_items = {
-            p for p in dbx_paths_lower if self.sync.is_excluded_by_user(p)
-        }
-        if len(newly_included_items) == 0:
-            return
+        # ---- compute & commit with optimistic revalidation under sync_lock -----------
+        folder_entries_cache: dict[str, list[Metadata]] = {}
+        max_attempts = 16
 
-        # ---- update excluded items list ----------------------------------------------
-        excluded_items.difference_update(newly_included_items)
+        for _ in range(max_attempts):
+            old_excluded_items = self.sync.excluded_items
+            excluded_items = set(old_excluded_items)
 
-        # Find parent folders that should also be newly included.
-        for dbx_path_lower in newly_included_items.copy():
-            for folder in excluded_items.copy():
-                # Include all parents which are required to download dbx_path_lower.
-                if is_child(dbx_path_lower, folder):
-                    # Remove parent folder from excluded list.
+            # Include paths that are themselves excluded OR have excluded descendants.
+            requested_includes = {
+                p
+                for p in dbx_paths_lower
+                if any(is_equal_or_child(p, e) for e in old_excluded_items)
+                or any(is_child(e, p) for e in old_excluded_items)
+            }
+            has_matching_pending = any(
+                self.sync.has_pending_excluded_cleanup_covering(p)
+                for p in dbx_paths_lower
+            )
+            if len(requested_includes) == 0 and not has_matching_pending:
+                return
+
+            newly_included_items: set[str] = set()
+
+            # Remove every excluded entry equal to or under any requested include.
+            for e in list(excluded_items):
+                if any(is_equal_or_child(e, req) for req in requested_includes):
+                    excluded_items.discard(e)
+                    newly_included_items.add(e)
+
+            for req in requested_includes:
+                if any(is_equal_or_child(req, e) for e in old_excluded_items):
+                    newly_included_items.add(req)
+
+            # Split excluded ancestor folders against ALL requested inclusions
+            # simultaneously so multiple sibling inclusions never re-exclude each other.
+            visited_split: set[str] = set()
+            local_excluded_siblings: set[str] = set()
+            while True:
+                ancestors_to_split = [
+                    folder
+                    for folder in sorted(excluded_items)
+                    if folder not in visited_split
+                    and any(is_child(req, folder) for req in requested_includes)
+                ]
+                if not ancestors_to_split:
+                    break
+                for folder in ancestors_to_split:
+                    visited_split.add(folder)
                     excluded_items.discard(folder)
-                    # Re-add their children (except parents of dbx_path_lower).
-                    for res in self.client.list_folder_iterator(folder):
-                        for entry in res.entries:
-                            if not is_equal_or_child(dbx_path_lower, entry.path_lower):
-                                excluded_items.add(entry.path_lower)
-
-                    # Add the parent to the download list.
                     newly_included_items.add(folder)
+                    entries = folder_entries_cache.get(folder)
+                    if entries is None:
+                        entries = [
+                            entry
+                            for res in self.client.list_folder_iterator(folder)
+                            for entry in res.entries
+                        ]
+                        folder_entries_cache[folder] = entries
+                    for entry in entries:
+                        ep = entry.path_lower
+                        if any(
+                            is_equal_or_child(ep, req) for req in requested_includes
+                        ):
+                            continue
+                        if any(is_child(req, ep) for req in requested_includes):
+                            if (
+                                isinstance(entry, FolderMetadata)
+                                and ep not in visited_split
+                            ):
+                                excluded_items.add(ep)
+                        else:
+                            excluded_items.add(ep)
+                    # Also keep local-only or pending-exclusion siblings under
+                    # `folder` excluded (and protected from selective-sync conflict
+                    # rename+upload) when partially re-including a child.
+                    for ep, ep_is_dir in self.sync.get_local_excluded_direct_children(
+                        folder
+                    ).items():
+                        if any(
+                            is_equal_or_child(ep, req) for req in requested_includes
+                        ):
+                            continue
+                        if any(is_child(req, ep) for req in requested_includes):
+                            if ep_is_dir and ep not in visited_split:
+                                excluded_items.add(ep)
+                        else:
+                            excluded_items.add(ep)
+                            local_excluded_siblings.add(ep)
 
-                # Include all children of dbx_path_lower.
-                if is_child(folder, dbx_path_lower):
-                    excluded_items.discard(folder)
+            if not self.sync.sync_lock.acquire(blocking=False):
+                raise BusyError("Cannot include item", "Please try again when idle.")
 
-        # ---- download items from Dropbox ---------------------------------------------
-        if self.sync.sync_lock.acquire(blocking=False):
-            self._logger.debug("Excluded items old: %s", pf_repr(self.excluded_items))
-            self._logger.debug("Excluded items new: %s", pf_repr(excluded_items))
             try:
-                self.sync.excluded_items = excluded_items
+                if self.sync.excluded_items != old_excluded_items:
+                    # Another selective-sync operation changed excluded_items while
+                    # listing remote folders; recompute against the latest snapshot.
+                    continue
+                needs_resplit = False
+                for folder in sorted(visited_split):
+                    for ep, ep_is_dir in self.sync.get_local_excluded_direct_children(
+                        folder
+                    ).items():
+                        if any(
+                            is_equal_or_child(ep, req) for req in requested_includes
+                        ):
+                            continue
+                        if any(is_child(req, ep) for req in requested_includes):
+                            if ep_is_dir and ep not in visited_split:
+                                needs_resplit = True
+                                break
+                        else:
+                            if not any(
+                                is_equal_or_child(ep, ex) for ex in excluded_items
+                            ):
+                                excluded_items.add(ep)
+                            local_excluded_siblings.add(ep)
+                    if needs_resplit:
+                        break
+                if needs_resplit:
+                    continue
+
+                self._logger.debug("Excluded items old: %s", pf_repr(old_excluded_items))
+                self._logger.debug("Excluded items new: %s", pf_repr(excluded_items))
+                self.sync.ensure_relocation_reconciled()
+                # Persist preserve_local markers BEFORE committing excluded_items so
+                # ENOSPC on state.save() aborts cleanly without exposing local siblings.
+                added_preserve_markers = (
+                    self.sync.register_preserved_local_exclusions(
+                        local_excluded_siblings, excluded_items
+                    )
+                    if local_excluded_siblings
+                    else []
+                )
+                try:
+                    self.sync.excluded_items = excluded_items
+                except Exception:
+                    for raw_m in added_preserve_markers:
+                        try:
+                            self.sync.discard_pending_excluded_deletion(raw_m)
+                        except Exception:
+                            pass
+                    raise
+                self.sync.update_pending_exclusions_for_include(
+                    excluded_items,
+                    dbx_paths_lower,
+                )
                 for dbx_path_lower in newly_included_items:
                     self._logger.info("Included '%s'", dbx_path_lower)
                     self.manager.download_queue.put(dbx_path_lower)
+                return
             finally:
                 self.sync.sync_lock.release()
 
-        else:
-            raise BusyError("Cannot include item", "Please try again when idle.")
+        raise BusyError(
+            "Cannot include item",
+            "Selective sync settings changed concurrently; please try again.",
+        )
 
     def excluded_status(self, dbx_path: str) -> str:
         """
@@ -1303,6 +1571,15 @@ class Maestral:
         self._logger.info("Moving Dropbox folder...")
 
         old_path = self.sync.dropbox_path
+        if not osp.isdir(old_path):
+            raise NoDropboxDirError(
+                "Local Dropbox directory is missing",
+                f'Cannot move missing Dropbox directory "{old_path}". '
+                "Use create_dropbox_directory() to re-create and re-sync from Dropbox.",
+            )
+
+        old_stat = os.stat(old_path)
+        old_real_path = osp.realpath(old_path)
         new_path = osp.realpath(osp.expanduser(new_path))
 
         try:
@@ -1312,6 +1589,11 @@ class Maestral:
         except FileNotFoundError:
             pass
 
+        if is_child(new_path, old_real_path):
+            raise ValueError(
+                f'Cannot move Dropbox directory "{old_path}" inside itself ("{new_path}").'
+            )
+
         if osp.exists(new_path):
             raise FileExistsError(f'Path "{new_path}" already exists.')
 
@@ -1319,14 +1601,186 @@ class Maestral:
         was_syncing = self.running
         self.stop_sync()
 
-        if osp.isdir(old_path):
-            # Will also create ancestors of new_path if required.
-            shutil.move(old_path, new_path)
-        else:
-            os.makedirs(new_path)
+        # Serialize relocation against selective-sync mutations and hold Linux
+        # kernel read leases continuously across cross-filesystem copy + remove.
+        with self.sync.sync_lock:
+            self.sync.ensure_relocation_reconciled()
 
-        # Update config file and client.
-        self.sync.dropbox_path = new_path
+            if not osp.isdir(old_path):
+                raise NoDropboxDirError(
+                    "Local Dropbox directory is missing",
+                    f'Cannot move missing Dropbox directory "{old_path}". '
+                    "Use create_dropbox_directory() to re-create and re-sync from Dropbox.",
+                )
+
+            post_stat = os.stat(old_path)
+            if (post_stat.st_dev, post_stat.st_ino) != (
+                old_stat.st_dev,
+                old_stat.st_ino,
+            ):
+                raise NoDropboxDirError(
+                    "Local Dropbox directory changed during shutdown",
+                    f'Source directory "{old_path}" was replaced while pausing sync; '
+                    "aborted move to prevent syncing against a replacement directory.",
+                )
+
+            old_identity = get_inode_identity(old_path, post_stat)
+            old_real_path = osp.realpath(old_path)
+            if is_child(new_path, old_real_path):
+                raise ValueError(
+                    f'Cannot move Dropbox directory "{old_path}" inside itself ("{new_path}").'
+                )
+
+            if osp.exists(new_path):
+                raise FileExistsError(f'Path "{new_path}" already exists.')
+
+            # Determine whether the move crosses filesystems BEFORE moving anything.
+            dest_probe = osp.dirname(new_path)
+            while dest_probe and not osp.exists(dest_probe):
+                parent_probe = osp.dirname(dest_probe)
+                if parent_probe == dest_probe:
+                    break
+                dest_probe = parent_probe
+            will_cross_fs = (
+                os.stat(dest_probe).st_dev != old_stat.st_dev
+                if dest_probe and osp.exists(dest_probe)
+                else False
+            )
+
+            def _ignore_special_files(directory: str, names: list[str]) -> set[str]:
+                ignored: set[str] = set()
+                for name in names:
+                    try:
+                        st = os.lstat(osp.join(directory, name))
+                        if not is_supported_item_mode(st.st_mode):
+                            ignored.add(name)
+                    except OSError:
+                        pass
+                return ignored
+
+            def _move_cross_fs() -> None:
+                dest_parent = osp.dirname(new_path)
+                os.makedirs(dest_parent, exist_ok=True)
+                self.sync.resume_pending_excluded_deletions()
+                tmp_dest = tempfile.mkdtemp(
+                    prefix=f".{osp.basename(new_path)}.maestral_move_",
+                    dir=dest_parent,
+                )
+                old_stage = osp.join(
+                    osp.dirname(old_path),
+                    f".{osp.basename(old_path)}.maestral_old_{uuid.uuid4().hex}",
+                )
+                self.sync.write_relocation_journal(
+                    old_path,
+                    new_path,
+                    phase="copying",
+                    old_identity=old_identity,
+                    tmp_dest=tmp_dest,
+                    old_stage=old_stage,
+                )
+                try:
+                    if osp.exists(new_path):
+                        raise FileExistsError(f'Path "{new_path}" already exists.')
+                    shutil.copytree(
+                        old_path,
+                        tmp_dest,
+                        symlinks=True,
+                        dirs_exist_ok=True,
+                        ignore=_ignore_special_files,
+                    )
+                    self.sync._verify_cross_fs_copy(old_path, tmp_dest)
+                    tmp_dest_identity = get_inode_identity(tmp_dest, os.lstat(tmp_dest))
+                    # Detach old_path -> old_stage and publish tmp_dest -> new_path
+                    # atomically without overwriting any existing destination.
+                    rename_noreplace(old_path, old_stage)
+                    try:
+                        self.sync._verify_cross_fs_copy(old_stage, tmp_dest)
+                        rename_noreplace(tmp_dest, new_path)
+                    except Exception:
+                        try:
+                            rename_noreplace(old_stage, old_path)
+                        except OSError:
+                            pass
+                        raise
+                except Exception:
+                    shutil.rmtree(tmp_dest, ignore_errors=True)
+                    if (
+                        osp.isdir(old_path)
+                        and not osp.exists(old_stage)
+                        and self.sync._dir_matches_identity(old_path, old_identity)
+                    ):
+                        self.sync.clear_relocation_journal()
+                    raise
+
+                self.sync.write_relocation_journal(
+                    old_path,
+                    new_path,
+                    phase="committed",
+                    old_identity=old_identity,
+                    expected_new_identity=tmp_dest_identity,
+                    old_stage=old_stage,
+                )
+                if not self.sync._dir_matches_identity(
+                    new_path, tmp_dest_identity
+                ) or not self.sync._relocation_dest_covers_indexed_stage(
+                    old_stage, new_path
+                ):
+                    raise MaestralApiError(
+                        "Dropbox destination changed during move",
+                        f'Destination "{new_path}" changed or is incomplete before committing; '
+                        "retained relocation journal to block unintended deletions.",
+                    )
+                self.sync.dropbox_path = new_path
+                source_cleared = self.sync._remove_verified_relocation_source(
+                    old_stage, new_path
+                )
+                if not self.sync._dir_matches_identity(
+                    new_path, tmp_dest_identity
+                ) or (
+                    not source_cleared
+                    and not self.sync._relocation_dest_covers_indexed_stage(
+                        old_stage, new_path
+                    )
+                ):
+                    raise MaestralApiError(
+                        "Dropbox destination changed during move",
+                        f'Destination "{new_path}" changed or lost files before finalizing move; '
+                        "retained relocation journal to block unintended deletions.",
+                    )
+                self.sync.clear_relocation_journal()
+
+            if will_cross_fs:
+                _move_cross_fs()
+            else:
+                self.sync.write_relocation_journal(
+                    old_path,
+                    new_path,
+                    phase="renaming",
+                    old_identity=old_identity,
+                    expected_new_identity=old_identity,
+                )
+                os.makedirs(osp.dirname(new_path), exist_ok=True)
+                try:
+                    rename_noreplace(old_path, new_path)
+                except OSError as rename_err:
+                    if rename_err.errno == errno.EXDEV:
+                        self.sync.clear_relocation_journal()
+                        _move_cross_fs()
+                    else:
+                        if osp.isdir(old_path) and self.sync._dir_matches_identity(
+                            old_path, old_identity
+                        ):
+                            self.sync.clear_relocation_journal()
+                        raise
+                else:
+                    if not self.sync._dir_matches_identity(new_path, old_identity):
+                        raise MaestralApiError(
+                            "Dropbox destination changed during move",
+                            f'Destination "{new_path}" was replaced immediately after '
+                            "renaming; retained relocation journal to block deletions.",
+                        )
+                    self.sync.dropbox_path = new_path
+                    self.sync.clear_relocation_journal()
 
         self._logger.info(f'Dropbox folder moved to "{new_path}"')
 
