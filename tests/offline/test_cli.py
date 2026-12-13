@@ -377,6 +377,50 @@ def test_foreground_start_unlinked_non_tty_exits_cleanly(
     assert shutdown_called.is_set()
 
 
+@pytest.mark.parametrize(
+    ("start_res", "should_stop"),
+    [
+        (Start.Ok, True),
+        (Start.AlreadyRunning, False),
+    ],
+)
+def test_background_start_unlinked_non_tty_stops_new_daemon_only(
+    start_res: Start, should_stop: bool
+) -> None:
+    from unittest.mock import patch
+
+    import maestral.daemon as daemon_mod
+
+    class _FakeProxy:
+        pending_link = True
+        pending_dropbox_folder = False
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> _FakeProxy:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    with (
+        patch.object(daemon_mod, "is_running", return_value=False),
+        patch.object(daemon_mod, "start_maestral_daemon_process", return_value=start_res),
+        patch.object(daemon_mod, "wait_for_startup"),
+        patch.object(daemon_mod, "MaestralProxy", _FakeProxy),
+        patch.object(daemon_mod, "stop_maestral_daemon_process") as stop_daemon,
+    ):
+        res = CliRunner().invoke(main, ["start"])
+
+    assert res.exit_code == 1
+    assert "maestral auth link" in res.output
+    if should_stop:
+        stop_daemon.assert_called_once_with("maestral")
+    else:
+        stop_daemon.assert_not_called()
+
+
 def test_auth_unlink_disables_autostart(m: Maestral) -> None:
     from unittest.mock import Mock, patch
 
@@ -615,12 +659,13 @@ def test_activity_reorders_active_first_and_uses_status_summary(m: Maestral) -> 
     ]
 
 
-def test_log_show_follow_streams_and_rejects_external(m: Maestral) -> None:
+def test_log_show_follow_streams_and_rejects_external(
+    m: Maestral, tmp_path: Path
+) -> None:
     from unittest.mock import patch
 
-    logfile = get_log_path("maestral", f"{m.config_name}.log")
-    with open(logfile, "w", encoding="utf-8") as f:
-        f.write("line-1\n")
+    logfile = tmp_path / "follow.log"
+    logfile.write_text("line-1\n", encoding="utf-8")
 
     runner = CliRunner()
     res_conflict = runner.invoke(main, ["log", "show", "-e", "-f", "-c", m.config_name])
@@ -642,7 +687,10 @@ def test_log_show_follow_streams_and_rejects_external(m: Maestral) -> None:
         else:
             raise KeyboardInterrupt
 
-    with patch("maestral.cli.cli_maintenance.time.sleep", side_effect=_sleep_and_append):
+    with (
+        patch("maestral.utils.appdirs.get_log_path", return_value=str(logfile)),
+        patch("maestral.cli.cli_maintenance.time.sleep", side_effect=_sleep_and_append),
+    ):
         res_follow = runner.invoke(main, ["log", "show", "-f", "-c", m.config_name])
 
     assert res_follow.exit_code == 0, res_follow.output

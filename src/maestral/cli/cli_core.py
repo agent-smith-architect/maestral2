@@ -324,7 +324,14 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
             echo("Please check logs for more information.")
             raise CliException("Failed to start Maestral daemon.")
 
-        startup_dialog()
+        try:
+            startup_dialog()
+        except BaseException as exc:
+            if res == Start.Ok and not (
+                isinstance(exc, SystemExit) and exc.code in (None, 0)
+            ):
+                stop_maestral_daemon_process(config_name)
+            raise
 
 
 @click.command(help="Stop the sync daemon.")
