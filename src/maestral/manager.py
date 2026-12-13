@@ -1353,15 +1353,18 @@ class SyncManager:
         while self._connection_helper_running:
             connected = check_connection(DROPBOX_API_HOSTNAME)
 
-            if connected != self.connected:
-                # Log the status change.
-                self._logger.info(CONNECTED if connected else CONNECTING)
+            # A pause or close may have arrived while the network check was in flight.
+            # Keep the autostart check and restart atomic with respect to stop().
+            with self._lock:
+                if not self._connection_helper_running:
+                    return
+                if connected != self.connected:
+                    self._logger.info(CONNECTED if connected else CONNECTING)
 
-            if connected:
-                if not self.running.is_set() and self.autostart.is_set():
+                if connected and not self.running.is_set() and self.autostart.is_set():
                     self.start()
 
-            self.connected = connected
+                self.connected = connected
 
             self._connection_helper_stop.wait(self.connection_check_interval)
 

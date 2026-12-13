@@ -782,6 +782,26 @@ def test_maestral_close_stops_connection_helper_promptly(config_name: str) -> No
     assert not m.manager.connection_helper.is_alive()
 
 
+def test_connection_probe_finishing_during_close_is_ignored(config_name: str) -> None:
+    from threading import Event
+
+    entered = Event()
+    ready = Event()
+
+    def delayed_probe(hostname: str) -> bool:
+        entered.set()
+        return ready.wait(5) and m.manager._connection_helper_stop.wait(5)
+
+    with patch("maestral.manager.check_connection", delayed_probe):
+        m = Maestral(config_name)
+        ready.set()
+        assert entered.wait(5)
+        m.close()
+
+    assert not m.manager.connection_helper.is_alive()
+    assert not m.manager.connected
+
+
 def test_macos_to_existing_unnormalized_path_joins_custom_root(tmp_path: Path) -> None:
     from maestral.utils.path import to_existing_unnormalized_path
 

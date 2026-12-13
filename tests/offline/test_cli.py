@@ -245,8 +245,7 @@ def test_log_clear(m: Maestral) -> None:
     assert "Hello from pytest!" in result.output
 
     # Stop connection helper to prevent spurious log messages.
-    m.manager._connection_helper_running = False
-    m.manager.connection_helper.join()
+    m.manager.close()
 
     # clear the logs
     result = runner.invoke(main, ["log", "clear", "-c", m.config_name])

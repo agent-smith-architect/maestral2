@@ -66,6 +66,9 @@ def isolated_env(tmp_path_factory, monkeypatch, request):
     monkeypatch.setattr("keyring.backend.get_all_keyring", lambda: [PlaintextKeyring()])
     monkeypatch.setenv("MAESTRAL_ALLOW_PLAINTEXT_KEYRING", "1")
 
+    # An offline test should never depend on Dropbox responding before close().
+    monkeypatch.setattr("maestral.manager.check_connection", lambda *a, **kw: False)
+
     clear_config_registries()
     yield
     clear_config_registries()
