@@ -242,6 +242,35 @@ def test_max_parallel_downloads_uses_own_config_key(client: DropboxClient) -> No
         engine._connection.close()
 
 
+def test_upload_limit_covers_metadata_batches(client: DropboxClient, tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from watchdog.events import FileDeletedEvent
+
+    from maestral.config import MaestralConfig
+
+    MaestralConfig(client.config_name).set("app", "max_parallel_uploads", 2)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    engine = SyncEngine(client)
+    try:
+        engine.dropbox_path = str(tmp_path)
+        with (
+            patch("maestral.sync.NUM_THREADS", 24),
+            patch("maestral.sync.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool,
+            patch.object(engine, "_create_remote_entry", side_effect=lambda event: event),
+        ):
+            events = engine._sync_events_from_fs_events(
+                [FileDeletedEvent(str(tmp_path / "gone")), DirCreatedEvent(str(folder))]
+            )
+            assert len(engine.apply_local_changes(events)) == 2
+
+        # Local indexing keeps the CPU pool. Both deletion and creation use the cap.
+        assert [call.kwargs["max_workers"] for call in pool.call_args_list] == [24, 2, 2]
+    finally:
+        engine.close()
+
+
 def test_sqlite_wal_mode_and_corrupt_db_recovery(client: DropboxClient) -> None:
     engine = SyncEngine(client)
     db_path = engine.database_path

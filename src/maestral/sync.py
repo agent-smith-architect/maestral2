@@ -719,8 +719,8 @@ class SyncEngine:
 
         max_parallel_downloads = self._conf.get("app", "max_parallel_downloads")
         self._parallel_down_semaphore = threading.Semaphore(max_parallel_downloads)
-        max_parallel_uploads = self._conf.get("app", "max_parallel_uploads")
-        self._parallel_up_semaphore = threading.Semaphore(max_parallel_uploads)
+        self._max_parallel_uploads = self._conf.get("app", "max_parallel_uploads")
+        self._parallel_up_semaphore = threading.Semaphore(self._max_parallel_uploads)
 
         # Data structures for internal communication.
         self._cancel_requested = Event()
@@ -4099,6 +4099,8 @@ class SyncEngine:
         if deleted:
             self._logger.info("Uploading deletions...")
 
+        # Limit the entire batch. Metadata checks, folder creation and deletions
+        # can all hit Dropbox before a file transfer acquires its upload slot.
         bound_create_remote = self._bind_current_cancel(self._create_remote_entry)
 
         res = do_parallel(
@@ -4106,6 +4108,7 @@ class SyncEngine:
             deleted,
             on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
             thread_name_prefix="maestral-upload-pool",
+            max_workers=self._max_parallel_uploads,
         )
         results.extend(res)
 
@@ -4124,6 +4127,7 @@ class SyncEngine:
                 other[level],
                 on_progress=lambda x, y: self._logger.info(f"Syncing ↑ {x}/{y}"),
                 thread_name_prefix="maestral-upload-pool",
+                max_workers=self._max_parallel_uploads,
             )
             results.extend(res)
 
@@ -7485,6 +7489,7 @@ def do_parallel(
     func: Callable[P, T],
     *iterables: list[Any],
     thread_name_prefix: str = "",
+    max_workers: int | None = None,
     on_progress: Callable[[int, int], Any] | None = None,
 ) -> Iterable[T]:
     """
@@ -7494,6 +7499,7 @@ def do_parallel(
     :param func: A callable that will take as many arguments as there are passed iterables.
     :param iterables: Arguments to pass to ``func``. All iterables must have the same size.
     :param thread_name_prefix: Used for internal ThreadPoolExecutor.
+    :param max_workers: Optional cap on the default worker count.
     :param on_progress: Callback when each task is completed. Takes the number of
         completed items and the total number of items as arguments.
     """
@@ -7501,11 +7507,12 @@ def do_parallel(
     if total == 0:
         return
 
-    max_in_flight = max(NUM_THREADS * 4, 16)
+    workers = NUM_THREADS if max_workers is None else min(NUM_THREADS, max_workers)
+    max_in_flight = max(workers * 4, 16)
     args_iter = iter(zip(*iterables))
 
     with ThreadPoolExecutor(
-        max_workers=NUM_THREADS, thread_name_prefix=thread_name_prefix
+        max_workers=workers, thread_name_prefix=thread_name_prefix
     ) as thread_pool_executor:
         pending: set[Future[T]] = set()
         for _ in range(min(max_in_flight, total)):

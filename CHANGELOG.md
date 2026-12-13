@@ -1,3 +1,16 @@
+## v2.3.3
+
+* History and Recent Changes now use sync completion time. Downloading an
+  older file keeps it in the history for the full retention period.
+* `maestral activity` puts active transfers first and labels queued items.
+* Upload batches now respect `max_parallel_uploads` during metadata checks,
+  folder creation and deletion. Local indexing and downloads keep their own
+  worker limits.
+* The sync log shows how long Dropbox has asked the client to wait before
+  retrying a rate-limited request.
+* Ignore late connection checks during shutdown and prevent a reconnect
+  from overriding a user pause.
+
 ## v2.3.2
 
 * On case-sensitive disks, creating a file such as `Report.txt` alongside an
