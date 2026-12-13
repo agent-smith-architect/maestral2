@@ -620,6 +620,22 @@ def test_piped_history_ls_long_and_config_files_preserve_long_paths(
     assert "…" not in res_cf.output
 
 
+def test_status_stopped_daemon(m: Maestral) -> None:
+    import json
+
+    runner = CliRunner()
+    args = ["status", "-c", m.config_name]
+    plain = runner.invoke(main, args)
+    assert plain.exit_code == 1
+    assert plain.output == "Maestral daemon is not running.\n"
+    result = runner.invoke(main, [*args, "--json"])
+    assert result.exit_code == 1
+    data = json.loads(result.output)
+    assert data["status"] == plain.output.strip()
+    assert data["error"] == "daemon_unavailable"
+    assert not data["connected"] and not data["idle"]
+
+
 def test_status_json_and_fatal_exit_code(m: Maestral, tmp_path: Path) -> None:
     import json
     from unittest.mock import patch

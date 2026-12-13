@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
@@ -104,7 +105,15 @@ def inject_proxy(
             try:
                 proxy = ctx.with_resource(MaestralProxy(config_name, fallback=fallback))
             except CommunicationError:
-                click.echo("Maestral daemon is not running.")
+                message = "Maestral daemon is not running."
+                if ctx.params.get("as_json"):
+                    message = json.dumps({
+                        "status": message,
+                        "error": "daemon_unavailable",
+                        "connected": False,
+                        "idle": False,
+                    })
+                click.echo(message)
                 ctx.exit(1)
             else:
                 return ctx.invoke(f, proxy, *args, **kwargs)

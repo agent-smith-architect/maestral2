@@ -105,8 +105,9 @@ commands. The most important are:
 - `maestral start|stop`: Starts or stops the Maestral sync daemon.
 - `maestral pause|resume`: Pauses or resumes syncing.
 - `maestral autostart -Y|-N`: Sets the daemon to start on log in.
-- `maestral status`: Gets the current status of Maestral.
-- `maestral history -n 10` shows the last ten sync events, ordered by sync time. Add a Dropbox path to filter by file.
+- `maestral status` shows sync status. Use `--json` for scripts. A fatal error or a stopped daemon returns exit code 1. If the daemon is unavailable, the JSON includes `"error": "daemon_unavailable"`.
+- `maestral history -n 10` shows the last ten sync events, ordered by sync time. Add a Dropbox path to filter by file or folder, including subfolders.
+- `maestral log show -f` shows recent log entries and follows new ones until you press Ctrl-C.
 - `maestral filestatus LOCAL_PATH`: Gets the sync status of an individual file or folder.
 - `maestral excluded add|remove|list`: Command group to manage excluded folders.
 - `maestral ls DROPBOX_PATH`: Lists the contents of a directory on Dropbox.
