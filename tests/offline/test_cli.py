@@ -421,6 +421,98 @@ def test_background_start_unlinked_non_tty_stops_new_daemon_only(
         stop_daemon.assert_not_called()
 
 
+def test_foreground_start_clean_shutdown_vs_transport_error() -> None:
+    import threading
+    from unittest.mock import patch
+
+    from Pyro5.errors import ConnectionClosedError
+
+    import maestral.daemon as daemon_mod
+
+    # Case 1: Clean external shutdown sets shutdown_event before Pyro closes.
+    ready_calls: list[str] = []
+    daemon_stopping_box: list[threading.Event] = []
+    proxy_entered = threading.Event()
+    shutdown_signalled = threading.Event()
+
+    class _FakeSD:
+        def notify(self, msg: str) -> None:
+            ready_calls.append(msg)
+
+    class _FakeProxyClosedOnStop:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> _FakeProxyClosedOnStop:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        @property
+        def pending_link(self) -> bool:
+            proxy_entered.set()
+            assert shutdown_signalled.wait(timeout=3)
+            raise ConnectionClosedError("daemon closed cleanly")
+
+    def _fake_start_daemon_clean(*args: object, **kwargs: object) -> None:
+        ev = kwargs.get("shutdown_event")
+        assert isinstance(ev, threading.Event)
+        daemon_stopping_box.append(ev)
+        assert proxy_entered.wait(timeout=3)
+        ev.set()
+        shutdown_signalled.set()
+
+    with (
+        patch.object(daemon_mod, "is_running", return_value=False),
+        patch.object(daemon_mod, "wait_for_startup"),
+        patch.object(daemon_mod, "MaestralProxy", _FakeProxyClosedOnStop),
+        patch.object(daemon_mod, "SystemdNotifier", _FakeSD),
+        patch.object(daemon_mod, "start_maestral_daemon", _fake_start_daemon_clean),
+    ):
+        res_clean = CliRunner().invoke(main, ["start", "-f"])
+
+    assert res_clean.exit_code == 0, res_clean.output
+    assert "READY=1" not in ready_calls
+
+    # Case 2: Genuine transport error while daemon is still running fails cleanly.
+    ready_calls.clear()
+    shutdown_called = threading.Event()
+
+    class _FakeProxyTransportError:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> _FakeProxyTransportError:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        @property
+        def pending_link(self) -> bool:
+            raise ConnectionClosedError("unexpected transport failure")
+
+        def shutdown_daemon(self) -> None:
+            shutdown_called.set()
+
+    def _fake_start_daemon_running(*args: object, **kwargs: object) -> None:
+        assert shutdown_called.wait(timeout=3)
+
+    with (
+        patch.object(daemon_mod, "is_running", return_value=False),
+        patch.object(daemon_mod, "wait_for_startup"),
+        patch.object(daemon_mod, "MaestralProxy", _FakeProxyTransportError),
+        patch.object(daemon_mod, "SystemdNotifier", _FakeSD),
+        patch.object(daemon_mod, "start_maestral_daemon", _fake_start_daemon_running),
+    ):
+        res_err = CliRunner().invoke(main, ["start", "-f"])
+
+    assert res_err.exit_code != 0
+    assert shutdown_called.is_set()
+    assert "READY=1" not in ready_calls
+
+
 def test_auth_unlink_disables_autostart(m: Maestral) -> None:
     from unittest.mock import Mock, patch
 
@@ -665,7 +757,8 @@ def test_log_show_follow_streams_and_rejects_external(
     from unittest.mock import patch
 
     logfile = tmp_path / "follow.log"
-    logfile.write_text("line-1\n", encoding="utf-8")
+    rotated = tmp_path / "follow.log.1"
+    logfile.write_text("line-1 café\n", encoding="utf-8")
 
     runner = CliRunner()
     res_conflict = runner.invoke(main, ["log", "show", "-e", "-f", "-c", m.config_name])
@@ -678,12 +771,21 @@ def test_log_show_follow_streams_and_rejects_external(
         nonlocal sleep_calls
         sleep_calls += 1
         if sleep_calls == 1:
-            with open(logfile, "a", encoding="utf-8") as f:
-                f.write("line-2\n")
+            # Write first half of a multi-byte UTF-8 character across polls.
+            with open(logfile, "ab") as f:
+                f.write("line-2 ".encode("utf-8") + "🚀".encode("utf-8")[:2])
         elif sleep_calls == 2:
+            with open(logfile, "ab") as f:
+                f.write("🚀".encode("utf-8")[2:] + b"\n")
+        elif sleep_calls == 3:
             # Simulate log clear + new entry after truncation.
-            with open(logfile, "w", encoding="utf-8") as f:
-                f.write("line-3\n")
+            logfile.write_text("line-3\n", encoding="utf-8")
+        elif sleep_calls == 4:
+            # Simulate log rotation with a final line on the old inode and a new file.
+            with open(logfile, "a", encoding="utf-8") as f:
+                f.write("line-4-rotated\n")
+            logfile.replace(rotated)
+            logfile.write_text("line-5-new\n", encoding="utf-8")
         else:
             raise KeyboardInterrupt
 
@@ -694,4 +796,6 @@ def test_log_show_follow_streams_and_rejects_external(
         res_follow = runner.invoke(main, ["log", "show", "-f", "-c", m.config_name])
 
     assert res_follow.exit_code == 0, res_follow.output
-    assert res_follow.output == "line-1\nline-2\nline-3\n"
+    assert res_follow.output == (
+        "line-1 café\nline-2 🚀\nline-3\nline-4-rotated\nline-5-new\n"
+    )

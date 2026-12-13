@@ -275,12 +275,18 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
 
     if foreground:
         setup_error: list[BaseException] = []
+        daemon_stopping = threading.Event()
 
         def foreground_setup() -> None:
             try:
                 keep_running = startup_dialog(foreground_mode=True)
             except BaseException as exc:
                 if isinstance(exc, SystemExit) and exc.code in (None, 0):
+                    return
+                if daemon_stopping.is_set() and (
+                    isinstance(exc, CommunicationError)
+                    or isinstance(exc.__cause__, CommunicationError)
+                ):
                     return
                 setup_error.append(exc)
                 # Ensure the foreground daemon exits instead of staying READY=1
@@ -291,6 +297,8 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
                 except Exception:
                     stop_maestral_daemon_process(config_name)
             else:
+                if daemon_stopping.is_set():
+                    return
                 SystemdNotifier().notify("READY=1")
                 if not keep_running:
                     try:
@@ -302,7 +310,12 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
         setup_thread = threading.Thread(target=foreground_setup, daemon=True)
         setup_thread.start()
 
-        start_maestral_daemon(config_name, log_to_stderr=verbose, defer_ready=True)
+        start_maestral_daemon(
+            config_name,
+            log_to_stderr=verbose,
+            defer_ready=True,
+            shutdown_event=daemon_stopping,
+        )
         setup_thread.join(timeout=5)
         if setup_error:
             err = setup_error[0]

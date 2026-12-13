@@ -696,6 +696,7 @@ def start_maestral_daemon(
     log_to_stderr: bool = False,
     *,
     defer_ready: bool = False,
+    shutdown_event: threading.Event | None = None,
 ) -> None:
     """
     Starts the Maestral daemon with event loop in the current thread.
@@ -839,6 +840,9 @@ def start_maestral_daemon(
                 watchdog_task = loop.create_task(periodic_watchdog())
 
             loop.run_until_complete(shutdown_future)
+
+            if shutdown_event is not None:
+                shutdown_event.set()
 
             for socket in daemon.sockets:
                 loop.remove_reader(socket.fileno())

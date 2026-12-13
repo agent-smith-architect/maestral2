@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import io
 import logging
 import os
 import textwrap
 import time
 from collections import deque
-from contextlib import ExitStack
 from os import path as osp
 from typing import TYPE_CHECKING, Any, cast
 
@@ -278,38 +278,46 @@ def _follow_log(
     log_file: str, *, initial_lines: int = 50, poll_interval: float = 0.2
 ) -> None:
     """Streams recent and newly appended lines from ``log_file`` until interrupted."""
-    with ExitStack() as stack:
-        f = stack.enter_context(open(log_file, encoding="utf-8", errors="replace"))
-        stat_info = os.fstat(f.fileno())
-        file_id = (stat_info.st_dev, stat_info.st_ino)
-        recent = deque(f, maxlen=initial_lines)
-        if recent:
-            click.echo("".join(recent), nl=False)
-        try:
-            while True:
-                chunk = f.read()
-                if chunk:
-                    click.echo(chunk, nl=False)
-                    continue
-                try:
-                    cur = os.stat(log_file)
-                except FileNotFoundError:
-                    time.sleep(poll_interval)
-                    continue
-                if (cur.st_dev, cur.st_ino) != file_id:
-                    new_f = stack.enter_context(
-                        open(log_file, encoding="utf-8", errors="replace")
-                    )
-                    f.close()
-                    f = new_f
-                    file_id = (cur.st_dev, cur.st_ino)
-                    continue
-                if cur.st_size < f.tell():
-                    f.seek(0)
-                    continue
+    first_open = True
+    try:
+        while True:
+            try:
+                with open(log_file, "rb") as f:
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    stat_info = os.fstat(f.fileno())
+                    file_id = (stat_info.st_dev, stat_info.st_ino)
+                    if first_open:
+                        first_open = False
+                        recent = deque(f, maxlen=initial_lines)
+                        if recent:
+                            click.echo(decoder.decode(b"".join(recent)), nl=False)
+                    while True:
+                        chunk = f.read()
+                        if chunk:
+                            click.echo(decoder.decode(chunk), nl=False)
+                            continue
+                        try:
+                            cur = os.stat(log_file)
+                        except FileNotFoundError:
+                            time.sleep(poll_interval)
+                            continue
+                        if (cur.st_dev, cur.st_ino) != file_id:
+                            tail = f.read()
+                            flushed = decoder.decode(tail, final=True)
+                            if flushed:
+                                click.echo(flushed, nl=False)
+                            break
+                        if cur.st_size < f.tell():
+                            f.seek(0)
+                            decoder.reset()
+                            continue
+                        time.sleep(poll_interval)
+            except FileNotFoundError:
+                if first_open:
+                    raise
                 time.sleep(poll_interval)
-        except KeyboardInterrupt:
-            return
+    except (KeyboardInterrupt, BrokenPipeError):
+        return
 
 
 @log.command(name="show", help="View logs with a pager in the console.")
