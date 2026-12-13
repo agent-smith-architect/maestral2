@@ -422,6 +422,30 @@ def test_folder_local_deletion_skips_when_remote_descendant_is_newer(
 # ---- P1.2: case-only and Unicode-only renames ---------------------------------------
 
 
+def test_move_of_unindexed_sibling_preserves_original(sync: SyncEngine) -> None:
+    root = Path(sync.dropbox_path)
+    original = root / "report.txt"
+    sibling = root / "Report.txt"
+    original.write_bytes(b"original")
+    if sibling.exists():
+        pytest.skip("Two case variants require a case-sensitive filesystem")
+    with sync._database_access():
+        sync._index_table.update(_make_index_entry("/report.txt"))
+    sibling.write_bytes(b"new sibling")
+    renamed = sibling.rename(root / "unique.txt")
+    event = SyncEvent.from_file_system_event(FileMovedEvent(str(sibling), str(renamed)), sync)
+    with (
+        patch.object(sync.client, "remove") as remove,
+        patch.object(sync.client, "move") as move,
+        patch.object(sync, "rescan") as rescan,
+    ):
+        assert sync._on_local_moved(event) is SyncStatus.Skipped
+        remove.assert_not_called()
+        move.assert_not_called()
+        rescan.assert_called_once_with(str(renamed))
+    assert original.read_bytes() == b"original" and renamed.read_bytes() == b"new sibling"
+
+
 def test_unicode_only_and_case_only_moves_do_not_delete_source(
     sync: SyncEngine,
 ) -> None:

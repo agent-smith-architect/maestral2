@@ -4754,6 +4754,19 @@ class SyncEngine:
 
         assert event.dbx_path_from_lower is not None
 
+        # A newly created sibling can be renamed before its creation is
+        # processed. Moving its shared Dropbox key would move the original.
+        source = self.get_index_entry(event.dbx_path_from_lower)
+        if (
+            source is not None
+            and source.dbx_path_cased != dbx_path_from
+            and self._exists_with_given_casing(
+                self.to_local_path_from_cased(source.dbx_path_cased)
+            )
+        ):
+            self.rescan(event.local_path)
+            return SyncStatus.Skipped
+
         # Journal destination retry intent BEFORE destructive remote operations
         # (including upload-error-only sources) so a mid-move state-save or SQLite
         # commit failure over an indexed destination never loses the forced retry.
