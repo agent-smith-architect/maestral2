@@ -8536,3 +8536,22 @@ def test_astra_final_3_blockers_exdev_writer_race_0555_conflict_copy_and_reloc_j
 
 
 
+
+
+def test_unicode_alias_is_not_a_sibling_during_type_change(sync: SyncEngine) -> None:
+    """On APFS a decomposed local name and the NFC index may address the same item."""
+    root = Path(sync.dropbox_path)
+    stored = root / "café.txt"
+    local = root / "cafe\u0301.txt"
+    local.write_bytes(b"file")
+    if not stored.exists():
+        pytest.skip("Filesystem stores NFC and NFD names separately")
+    with sync._database_access():
+        sync._index_table.update(_make_index_entry("/café.txt"))
+    local.unlink()
+    local.mkdir()
+    assert local.samefile(stored)
+    event = SyncEvent.from_file_system_event(FileDeletedEvent(str(local)), sync)
+    with patch.object(sync.client, "get_metadata", return_value=None) as lookup:
+        sync._on_local_deleted(event)
+    lookup.assert_called_once_with(event.dbx_path, include_deleted=True)

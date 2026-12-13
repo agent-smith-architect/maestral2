@@ -4422,13 +4422,14 @@ class SyncEngine:
 
     def _has_indexed_sibling(self, dbx_path: str, entry: IndexEntry | None) -> bool:
         """A different spelling still occupies the indexed Dropbox path."""
-        return (
-            entry is not None
-            and entry.dbx_path_cased != dbx_path
-            and self._exists_with_given_casing(
-                self.to_local_path_from_cased(entry.dbx_path_cased)
-            )
-        )
+        if entry is None or entry.dbx_path_cased == dbx_path:
+            return False
+        indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
+        if not self._exists_with_given_casing(indexed):
+            return False
+        # Different Unicode spellings may still address the same item on APFS.
+        local = self.to_local_path_from_cased(dbx_path)
+        return self.get_index_entry_for_local_path(local) is None
 
     def _handle_normalization_conflict(self, event: SyncEvent) -> bool:
         """
