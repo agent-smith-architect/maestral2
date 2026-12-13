@@ -2949,6 +2949,8 @@ class SyncEngine:
                 cased_path = to_existing_unnormalized_path(self.dropbox_path)
             except (FileNotFoundError, NotADirectoryError):
                 raise exception
+            except OSError as exc:
+                raise os_to_maestral_error(exc, local_path=self.dropbox_path) from exc
 
             if cased_path != self.dropbox_path:
                 title = "Dropbox folder renamed"

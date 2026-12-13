@@ -35,6 +35,7 @@ from .constants import (
     SYNCING,
 )
 from .core import TeamRootInfo, UserRootInfo
+from .errorhandling import os_to_maestral_error
 from .exceptions import (
     CancelledError,
     DropboxConnectionError,
@@ -758,6 +759,10 @@ class SyncManager:
                 local_dropbox_dirlist = list(os.scandir(self.sync.dropbox_path))
             except (FileNotFoundError, NotADirectoryError):
                 local_dropbox_dirlist = []
+            except OSError as exc:
+                raise os_to_maestral_error(
+                    exc, local_path=self.sync.dropbox_path
+                ) from exc
 
         interrupted_dirs = [
             entry.path
@@ -843,6 +848,10 @@ class SyncManager:
                 "restart Maestral to set up a new folder."
             )
             raise NoDropboxDirError(title, msg)
+        except OSError as exc:
+            raise os_to_maestral_error(
+                exc, local_path=self.sync.dropbox_path
+            ) from exc
 
         with self.sync.sync_lock:
             self.sync.ensure_relocation_reconciled()
@@ -853,8 +862,13 @@ class SyncManager:
                 self.sync.resume_pending_excluded_deletions(raise_on_error=False)
             except Exception:
                 pass
-            with os.scandir(self.sync.dropbox_path) as it:
-                local_dropbox_dirlist = list(it)
+            try:
+                with os.scandir(self.sync.dropbox_path) as it:
+                    local_dropbox_dirlist = list(it)
+            except OSError as exc:
+                raise os_to_maestral_error(
+                    exc, local_path=self.sync.dropbox_path
+                ) from exc
             old_excluded_items = self.sync.excluded_items
 
             new_user_home_path_lower = normalize(new_user_home_path)

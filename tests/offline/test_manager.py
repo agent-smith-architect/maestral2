@@ -385,3 +385,64 @@ def test_inotify_error_links_to_maestral2_docs(m: Maestral, tmp_path: Path) -> N
     ):
         m.manager._create_observer()
     assert f"{DOCS_URL}/docs/inotify-limits/" in exc_info.value.message
+
+
+def test_preflight_permission_error_recorded_as_fatal_error(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Filesystem OSErrors during startup preflight surface in fatal_errors."""
+    import errno
+
+    from maestral.exceptions import InsufficientPermissionsError
+
+    m.sync.dropbox_path = str(tmp_path)
+    err = PermissionError(errno.EACCES, "Permission denied", str(tmp_path))
+
+    # Case 1: Offline start() preflight hits PermissionError in _assert_no_interrupted_migration.
+    with (
+        mock.patch("maestral.manager.check_connection", return_value=False),
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
+        mock.patch("maestral.manager.os.scandir", side_effect=err),
+    ):
+        m.manager.start()
+
+    assert not m.manager.wait_for_startup_preflight(timeout=0)
+    assert any(isinstance(e, InsufficientPermissionsError) for e in m.fatal_errors)
+
+    # Case 2: Online startup_worker() preflight hits PermissionError in check_and_update_path_root.
+    m.clear_fatal_errors()
+    m.manager.running.set()
+    with (
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
+        mock.patch.object(m.sync, "load_mignore_file"),
+        mock.patch.object(m.client, "get_space_usage"),
+        mock.patch("maestral.manager.os.scandir", side_effect=err),
+    ):
+        m.manager.startup_worker(
+            m.manager.running, m.manager.startup_completed, m.manager.autostart
+        )
+
+    assert not m.manager.wait_for_startup_preflight(timeout=0)
+    assert any(isinstance(e, InsufficientPermissionsError) for e in m.fatal_errors)
+
+
+def test_ensure_dropbox_folder_present_wraps_oserror_on_case_insensitive_fs(
+    m: Maestral, tmp_path: Path
+) -> None:
+    import errno
+
+    from maestral.exceptions import InsufficientPermissionsError
+
+    m.sync.dropbox_path = str(tmp_path)
+    err = PermissionError(errno.EACCES, "Permission denied", str(tmp_path))
+    with (
+        mock.patch.object(
+            type(m.sync),
+            "is_fs_case_sensitive",
+            new_callable=mock.PropertyMock,
+            return_value=False,
+        ),
+        mock.patch("maestral.sync.to_existing_unnormalized_path", side_effect=err),
+        pytest.raises(InsufficientPermissionsError),
+    ):
+        m.sync.ensure_dropbox_folder_present()
