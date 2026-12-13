@@ -2513,9 +2513,8 @@ class SyncEngine:
     def get_index_entry_for_local_path(self, local_path: str) -> IndexEntry | None:
         """
         Gets the index entry for the given local path. Ensures that the index entry has
-        the correct casing but ignore unicode normalisation differences. Dropbox always
-        normalizes to composed (NFC) on upload, even in the display_path, so we cannot
-        distinguish.
+        the correct casing. Dropbox normalizes names to NFC, so accept Unicode
+        variants unless the local filesystem stores two distinct items.
 
         :param local_path: Local path as returned by file system APIs.
         :returns: Index entry or ``None`` if no entry exists for the given path.
@@ -2535,8 +2534,8 @@ class SyncEngine:
                     same_item = osp.samestat(
                         os.lstat(local_path), os.lstat(indexed_local)
                     )
-                except OSError:
-                    same_item = False
+                except (FileNotFoundError, NotADirectoryError):
+                    return None
                 if not same_item:
                     return None
             return index_entry
@@ -4421,6 +4420,16 @@ class SyncEngine:
 
             return src_is_mignore or dest_is_mignore
 
+    def _has_indexed_sibling(self, dbx_path: str, entry: IndexEntry | None) -> bool:
+        """A different spelling still occupies the indexed Dropbox path."""
+        return (
+            entry is not None
+            and entry.dbx_path_cased != dbx_path
+            and self._exists_with_given_casing(
+                self.to_local_path_from_cased(entry.dbx_path_cased)
+            )
+        )
+
     def _handle_normalization_conflict(self, event: SyncEvent) -> bool:
         """
         Checks for other items in the same directory with a different name but the same
@@ -4436,6 +4445,13 @@ class SyncEngine:
         # also preserves the fast path for ordinary edits without scanning directories.
         if self.get_index_entry_for_local_path(event.local_path) is not None:
             return False
+
+        # A parent conflict copy may already have moved the entire subtree.
+        # Ignore stale child events rather than updating the indexed sibling.
+        if not exists(event.local_path):
+            return self._has_indexed_sibling(
+                event.dbx_path, self.get_index_entry(event.dbx_path_lower)
+            )
 
         dirname, basename = osp.split(event.local_path)
         equivalent_paths = get_existing_equivalent_paths(basename, root=dirname)
@@ -4473,6 +4489,13 @@ class SyncEngine:
                         )
 
                 self.rescan(local_path_cc)
+                if (
+                    event.is_moved
+                    and event.local_path_from
+                    and event.dbx_path_from_lower != event.dbx_path_lower
+                    and not exists(event.local_path_from)
+                ):
+                    self.rescan(event.local_path_from)
 
             self._logger.info(
                 'Normalization conflict: renamed "%s" to "%s"',
@@ -4777,13 +4800,7 @@ class SyncEngine:
         # A newly created sibling can be renamed before its creation is
         # processed. Moving its shared Dropbox key would move the original.
         source = self.get_index_entry(event.dbx_path_from_lower)
-        if (
-            source is not None
-            and source.dbx_path_cased != dbx_path_from
-            and self._exists_with_given_casing(
-                self.to_local_path_from_cased(source.dbx_path_cased)
-            )
-        ):
+        if self._has_indexed_sibling(dbx_path_from, source):
             self.rescan(event.local_path)
             return SyncStatus.Skipped
 
@@ -5143,11 +5160,7 @@ class SyncEngine:
             )
             return SyncStatus.Skipped
 
-        indexed_local = self.to_local_path_from_cased(index_entry.dbx_path_cased)
-        if (
-            self.get_index_entry_for_local_path(event.local_path) is None
-            and self._exists_with_given_casing(indexed_local)
-        ):
+        if self._has_indexed_sibling(event.dbx_path, index_entry):
             # Deleting an unindexed colliding sibling must never delete the surviving
             # indexed item on Dropbox or clear its pending upload state.
             self._logger.debug(

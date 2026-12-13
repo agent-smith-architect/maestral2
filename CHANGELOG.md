@@ -1,5 +1,8 @@
 ## v2.3.2
 
+* On case-sensitive disks, creating a file such as `Report.txt` alongside an
+  indexed `report.txt` now preserves the original and syncs a conflict copy.
+  Moving or deleting the new file no longer targets the original on Dropbox.
 * Upload-only profiles now skip downloads at startup. Queued and failed
   downloads stay pending until downloads are enabled.
 * The CLI and Mac menu show "Starting sync..." while the foreground service

@@ -498,3 +498,17 @@ def test_unicode_sibling_collision_live_and_startup_scan(env: _CollisionEnv) -> 
     assert (env.dbx / f"{Path(nfc_name).stem} (unicode conflict).txt").read_bytes() == b"live nfd sibling"
     assert (env.dbx / f"{Path(nfc_name).stem} (unicode conflict 1).txt").read_bytes() == b"offline nfd sibling"
     assert env.remote.contents[normalize("/" + nfc_name)] == b"original nfc"
+
+
+def test_move_into_existing_sibling_rescans_both_paths(env: _CollisionEnv) -> None:
+    original = env.seed_file("report.txt", b"original")
+    other = env.seed_file("other.txt", b"new", rev="other", dbx_id="id:other")
+    dest = other.rename(env.dbx / "Report.txt")
+
+    env.apply_fs_events([FileMovedEvent(str(other), str(dest))])
+    env.flush_rescanned()
+
+    assert not env.remote.move_calls
+    assert env.remote.remove_calls == [("/other.txt", "other")]
+    assert original.read_bytes() == env.remote.contents["/report.txt"] == b"original"
+    assert env.remote.contents["/report (case conflict).txt"] == b"new"
