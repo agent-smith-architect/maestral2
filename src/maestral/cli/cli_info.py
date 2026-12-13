@@ -201,8 +201,6 @@ def history(m: Maestral, dropbox_path: str, limit: int) -> None:
 @inject_proxy(fallback=True, existing_config=True)
 @convert_api_errors
 def ls(m: Maestral, long: bool, dropbox_path: str, include_deleted: bool) -> None:
-    echo("Loading...\r", nl=False)
-
     entries_iter = m.list_folder_iterator(
         dropbox_path,
         recursive=False,
@@ -265,10 +263,10 @@ def ls(m: Maestral, long: bool, dropbox_path: str, include_deleted: bool) -> Non
         console.print(table)
 
     elif not sys.stdout.isatty():
-        names = [entry.name for entries in entries_iter for entry in entries]
-        console.print("\n".join(names))
+        for entry in entries:
+            echo(entry.name)
 
-    else:
+    elif entries:
         fields: list[Text] = []
 
         for entry in entries:

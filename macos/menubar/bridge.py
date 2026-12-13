@@ -54,11 +54,14 @@ def main(action: str) -> None:
             elif action not in ("status", "details"):
                 raise ValueError(f"Unknown action: {action}")
 
+            options = {"include_details": True} if action == "details" else {}
             try:
-                if action == "details":
-                    state = daemon.get_status_summary(include_details=True)
-                else:
-                    state = daemon.get_status_summary()
+                state = daemon.get_status_summary(**options)
+            except TypeError as exc:
+                # A running 2.2.1 or 2.3.0 daemon only has the summary.
+                if "include_details" not in str(exc):
+                    raise
+                state = daemon.get_status_summary()
             except AttributeError as exc:
                 raise RuntimeError("Update and restart the sync service to connect this menu.") from exc
             folder = state["folder"]

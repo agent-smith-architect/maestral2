@@ -120,7 +120,7 @@ def notify() -> None:
 @click.argument(
     "level_name",
     required=False,
-    type=click.Choice(["ERROR", "SYNCISSUE", "FILECHANGE"], case_sensitive=False),
+    type=click.Choice(["NONE", "ERROR", "SYNCISSUE", "FILECHANGE"], case_sensitive=False),
 )
 @inject_proxy(fallback=True, existing_config=True)
 def notify_level(m: Maestral, level_name: str) -> None:
@@ -139,7 +139,7 @@ def notify_level(m: Maestral, level_name: str) -> None:
     help="Snooze desktop notifications of file changes.",
 )
 @click.argument("minutes", type=click.IntRange(min=0))
-@inject_proxy(fallback=True, existing_config=True)
+@inject_proxy(fallback=False, existing_config=True)
 def notify_snooze(m: Maestral, minutes: int) -> None:
     m.notification_snooze = minutes
 

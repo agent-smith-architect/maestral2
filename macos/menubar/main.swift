@@ -159,8 +159,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         header.setFrameSize(NSSize(width: min(340, header.fittingSize.width), height: header.fittingSize.height))
         status.view = header
         if let changes = state.recent { renderRecent(changes) }
-        recent.isHidden = state.folder?.isEmpty != false || state.paused == nil
-        if recent.submenu == nil { recent.isEnabled = false }
+        recent.isHidden = state.folder?.isEmpty != false || recent.submenu == nil
         let count = state.issueCount ?? 0
         issues.title = "\(count) sync issue" + (count == 1 ? "" : "s")
         issues.isHidden = count == 0

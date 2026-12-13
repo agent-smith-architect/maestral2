@@ -581,16 +581,12 @@ class Maestral:
     @property
     def notification_level(self) -> int:
         """Level for desktop notifications. See :mod:`notify` for level definitions."""
-        if not self._dn:
-            raise RuntimeError("Desktop notifications require an event loop")
-        return self._dn.notify_level
+        return self._conf.get("app", "notification_level")
 
     @notification_level.setter
     def notification_level(self, level: int) -> None:
         """Setter: notification_level."""
-        if not self._dn:
-            raise RuntimeError("Desktop notifications require an event loop")
-        self._dn.notify_level = level
+        self._conf.set("app", "notification_level", level)
 
     @property
     def bandwidth_limit_down(self) -> float:

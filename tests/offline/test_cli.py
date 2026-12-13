@@ -270,3 +270,32 @@ def test_history_limit(m: Maestral) -> None:
         history.assert_called_once_with(None, limit=3)
         result = runner.invoke(main, ["history", "-c", m.config_name, "--limit", "0"])
         assert result.exit_code == 2
+
+
+def test_ls_piped_and_empty(m: Maestral) -> None:
+    from unittest.mock import patch
+    from maestral.core import Metadata
+
+    runner = CliRunner()
+    with patch("maestral.daemon.MaestralProxy") as proxy:
+        pages = proxy.return_value.__enter__.return_value.list_folder_iterator
+        names = ["zeta", "[red]draft[/red]", "a" * 120]
+        pages.return_value = iter([[Metadata(name, "/" + name.lower(), "/" + name)] for name in names])
+        result = runner.invoke(main, ["ls", "-c", m.config_name])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == sorted(names)
+        pages.return_value = iter([[]])
+        with patch("maestral.cli.cli_info.sys") as mock_sys:
+            mock_sys.stdout.isatty.return_value = True
+            result = runner.invoke(main, ["ls", "-c", m.config_name])
+        assert result.exit_code == 0, result.output
+
+
+def test_stopped_daemon_notification_settings(m: Maestral) -> None:
+    runner = CliRunner()
+    args = ["notify", "level", "-c", m.config_name]
+    assert runner.invoke(main, [*args, "none"]).exit_code == 0
+    assert "NONE" in runner.invoke(main, args).output
+    result = runner.invoke(main, ["notify", "snooze", "20", "-c", m.config_name])
+    assert result.exit_code == 1
+    assert "daemon is not running" in result.output

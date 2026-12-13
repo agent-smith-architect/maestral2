@@ -1149,3 +1149,21 @@ def test_menu_starts_configured_login_job(loaded: bool, tmp_path: Path) -> None:
         expected = ("kickstart", f"{domain}/{label}") if loaded else ("bootstrap", domain, str(plist))
         assert ctl.call_args_list[1].args == expected
         wait.assert_called_once_with("maestral", timeout=10)
+
+
+def test_menu_details_with_previous_daemon(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+    from macos.menubar import bridge
+
+    def previous_summary() -> dict[str, object]:
+        return {
+            "status": "Up to date", "folder": str(tmp_path), "connected": True,
+            "paused": False, "issue_count": 0, "can_toggle": True,
+        }
+
+    with patch.object(bridge, "MaestralProxy") as proxy:
+        proxy.return_value.__enter__.return_value.get_status_summary = previous_summary
+        bridge.main("details")
+        state = json.loads(capsys.readouterr().out)
+        assert state["canToggle"] and state["status"] == "Up to date"
+        assert state["folder"] == str(tmp_path)
