@@ -19,6 +19,7 @@ import tempfile
 import time
 import uuid
 from asyncio import AbstractEventLoop, Future
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from threading import Event, Lock
 from typing import Any
@@ -184,6 +185,7 @@ class Maestral:
         # finishes checking account access and calls start_sync.
         self._startup_lock = Lock()
         self._pause_counter = 0
+        self._moving_dropbox_dir = False
         self._setup_complete = Event()
         if not awaiting_startup:
             self._setup_complete.set()
@@ -678,6 +680,9 @@ class Maestral:
         """Whether syncing is currently stopping after a pause request (read only)."""
         return (
             self._setup_complete.is_set()
+            and self._pause_counter > 0
+            and not self._moving_dropbox_dir
+            and not self.manager._migration_active
             and not self.manager.autostart.is_set()
             and self.sync.busy()
         )
@@ -1681,6 +1686,14 @@ class Maestral:
         else:
             return "included"
 
+    @contextmanager
+    def _relocating_dropbox_dir(self) -> Iterator[None]:
+        self._moving_dropbox_dir = True
+        try:
+            yield
+        finally:
+            self._moving_dropbox_dir = False
+
     def move_dropbox_directory(self, new_path: str) -> None:
         """
         Sets the local Dropbox directory. This moves all local files to the new location
@@ -1730,7 +1743,8 @@ class Maestral:
 
         # Serialize relocation against selective-sync mutations and hold Linux
         # kernel read leases continuously across cross-filesystem copy + remove.
-        with self.sync.sync_lock:
+        with self.sync.sync_lock, self._relocating_dropbox_dir():
+            self._logger.info("Moving Dropbox folder...")
             self.sync.ensure_relocation_reconciled()
 
             if not osp.isdir(old_path):

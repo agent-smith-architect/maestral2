@@ -302,6 +302,8 @@ def test_pausing_status_while_sync_busy_does_not_report_syncing(
 ) -> None:
     m.set_conf("auth", "account_id", "configured")
     m.sync.dropbox_path = str(tmp_path)
+    with patch.object(m.manager, "stop"):
+        m.stop_sync()
     m.manager.autostart.clear()
     with (
         patch.object(m.sync, "busy", return_value=True),
@@ -320,6 +322,73 @@ def test_pausing_status_while_sync_busy_does_not_report_syncing(
         assert summary["pausing"] is True
         assert summary["paused"] is False
         assert summary["can_toggle"] is False
+
+
+def test_pausing_is_false_during_path_root_migration(
+    m: Maestral, tmp_path: Path
+) -> None:
+    m.set_conf("auth", "account_id", "configured")
+    m.sync.dropbox_path = str(tmp_path)
+    m.manager.autostart.clear()
+    m._logger.info("Migrating team folder...")
+
+    # Migration clears autostart and holds sync_lock without a user pause.
+    with (
+        patch.object(m.sync, "busy", return_value=True),
+        patch.object(m.manager, "connected", True),
+    ):
+        assert m.pausing is False
+        summary = m.get_status_summary()
+        assert summary["pausing"] is False
+        assert summary["status"] == "Migrating team folder..."
+
+        # Even if stop_sync() ran, an active migration still suppresses PAUSING.
+        m.manager._migration_active = True
+        try:
+            with patch.object(m.manager, "stop"):
+                m.stop_sync()
+            assert m.pausing is False
+            summary = m.get_status_summary()
+            assert summary["pausing"] is False
+            assert summary["status"] == "Migrating team folder..."
+        finally:
+            m.manager._migration_active = False
+
+
+def test_pausing_is_false_during_move_dropbox_directory(
+    m: Maestral, tmp_path: Path
+) -> None:
+    old_dir = tmp_path / "Dropbox"
+    old_dir.mkdir()
+    new_dir = tmp_path / "DropboxMoved"
+    m.set_conf("auth", "account_id", "configured")
+    m.sync.dropbox_path = str(old_dir)
+
+    observed: list[tuple[bool, str]] = []
+    orig_rename = maestral.main.rename_noreplace
+
+    def _spy_rename(src: str, dst: str) -> None:
+        # Probe from a second thread because RLock is re-entrant on the caller thread.
+        import threading
+
+        def _probe() -> None:
+            summary = m.get_status_summary()
+            observed.append((summary["pausing"], summary["status"]))
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=3)
+        orig_rename(src, dst)
+
+    with (
+        patch.object(m, "_check_linked"),
+        patch.object(m.manager, "connected", True),
+        patch("maestral.main.rename_noreplace", side_effect=_spy_rename),
+    ):
+        m.move_dropbox_directory(str(new_dir))
+
+    assert observed == [(False, "Moving Dropbox folder...")]
+    assert m._moving_dropbox_dir is False
 
 
 def test_unlinked_daemon_reports_actionable_status(m: Maestral) -> None:
