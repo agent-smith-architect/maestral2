@@ -1,0 +1,550 @@
+@layer base, layout, components;
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+
+    /* Tier 1: Palette */
+    --bg-light: #ffffff;
+    --bg-dark: #0d1117;
+    --surface-light: #f6f8fa;
+    --surface-dark: #161b22;
+    --code-bg-light: #f3f6fa;
+    --code-bg-dark: #11161d;
+    --border-light: #d8dee6;
+    --border-dark: #2c3543;
+    --text-light: #151b26;
+    --text-dark: #e6edf3;
+    --muted-light: #526074;
+    --muted-dark: #94a3b8;
+    --brand-light: #0057e7;
+    --brand-dark: #60a5fa;
+    --brand-hover-light: #0044b8;
+    --brand-hover-dark: #93c5fd;
+    --brand-tint-light: #ebf3ff;
+    --brand-tint-dark: #13233b;
+    --ok-light: #166534;
+    --ok-dark: #4ade80;
+    --err-light: #b91c1c;
+    --err-dark: #f87171;
+
+    /* Tier 2: Semantic tokens with prefers-color-scheme fallback */
+    --bg: var(--bg-light);
+    --surface: var(--surface-light);
+    --code-bg: var(--code-bg-light);
+    --border: var(--border-light);
+    --text: var(--text-light);
+    --muted: var(--muted-light);
+    --brand: var(--brand-light);
+    --brand-hover: var(--brand-hover-light);
+    --brand-tint: var(--brand-tint-light);
+    --ok: var(--ok-light);
+    --err: var(--err-light);
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --radius: 12px;
+    --radius-sm: 8px;
+    --max-width: 62rem;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: var(--bg-dark);
+      --surface: var(--surface-dark);
+      --code-bg: var(--code-bg-dark);
+      --border: var(--border-dark);
+      --text: var(--text-dark);
+      --muted: var(--muted-dark);
+      --brand: var(--brand-dark);
+      --brand-hover: var(--brand-hover-dark);
+      --brand-tint: var(--brand-tint-dark);
+      --ok: var(--ok-dark);
+      --err: var(--err-dark);
+    }
+  }
+
+  @supports (color: light-dark(white, black)) {
+    :root {
+      --bg: light-dark(var(--bg-light), var(--bg-dark));
+      --surface: light-dark(var(--surface-light), var(--surface-dark));
+      --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      --border: light-dark(var(--border-light), var(--border-dark));
+      --text: light-dark(var(--text-light), var(--text-dark));
+      --muted: light-dark(var(--muted-light), var(--muted-dark));
+      --brand: light-dark(var(--brand-light), var(--brand-dark));
+      --brand-hover: light-dark(var(--brand-hover-light), var(--brand-hover-dark));
+      --brand-tint: light-dark(var(--brand-tint-light), var(--brand-tint-dark));
+      --ok: light-dark(var(--ok-light), var(--ok-dark));
+      --err: light-dark(var(--err-light), var(--err-dark));
+    }
+  }
+
+  html {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    line-height: 1.6;
+    accent-color: var(--brand);
+    scroll-behavior: smooth;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--text);
+  }
+
+  a {
+    color: var(--brand);
+    text-underline-offset: 0.18em;
+  }
+
+  a:hover {
+    color: var(--brand-hover);
+  }
+
+  :where(a, button, summary, pre):focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    background-color: var(--code-bg);
+    padding: 0.14em 0.38em;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+  }
+
+  pre code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: 0.875rem;
+    line-height: 1.55;
+  }
+
+  h1, h2, h3 {
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    margin-block-start: 0;
+  }
+}
+
+@layer layout {
+  .wrap {
+    max-inline-size: var(--max-width);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+  }
+
+  .site-header {
+    border-block-end: 1px solid var(--border);
+    background-color: var(--bg);
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 10;
+  }
+
+  .nav-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1.5rem;
+    padding-block: 0.85rem;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-weight: 700;
+    font-size: 1.05rem;
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    gap: 0.35rem 1.15rem;
+    font-size: 0.9375rem;
+  }
+
+  .nav-links a {
+    color: var(--muted);
+    text-decoration: none;
+    font-weight: 500;
+  }
+
+  .nav-links a:hover {
+    color: var(--text);
+  }
+
+  .hero {
+    padding-block: 3.5rem 2.75rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 1.5rem 2rem;
+    align-items: center;
+  }
+
+  @media (max-width: 640px) {
+    .hero-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .section {
+    padding-block: 2.75rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .section:last-of-type {
+    border-block-end: 0;
+  }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(16.5rem, 1fr));
+    gap: 1rem;
+    margin-block-start: 1.25rem;
+  }
+
+  .install-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+    gap: 1.25rem;
+    margin-block-start: 1.25rem;
+  }
+
+  @media (max-width: 480px) {
+    .install-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .site-footer {
+    border-block-start: 1px solid var(--border);
+    padding-block: 2rem;
+    color: var(--muted);
+    font-size: 0.9rem;
+  }
+}
+
+@layer components {
+  .skip-link {
+    position: absolute;
+    inset-inline-start: -9999px;
+    inset-block-start: 0.5rem;
+    background: var(--brand);
+    color: #ffffff;
+    padding: 0.5rem 0.9rem;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    font-weight: 600;
+    z-index: 100;
+  }
+
+  .skip-link:focus {
+    inset-inline-start: 0.75rem;
+  }
+
+  .eyebrow {
+    display: inline-block;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--brand);
+    background-color: var(--brand-tint);
+    padding: 0.2rem 0.65rem;
+    border-radius: 999px;
+    margin-block-end: 0.75rem;
+  }
+
+  .hero h1 {
+    font-size: clamp(2rem, 4vw, 2.75rem);
+    margin-block-end: 0.65rem;
+  }
+
+  .lead {
+    font-size: 1.075rem;
+    color: var(--muted);
+    max-inline-size: 46rem;
+    margin-block: 0 1.4rem;
+  }
+
+  .cta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.58rem 1.05rem;
+    border-radius: var(--radius-sm);
+    font-weight: 600;
+    font-size: 0.9375rem;
+    text-decoration: none;
+    border: 1px solid var(--border);
+    background-color: var(--surface);
+    color: var(--text);
+  }
+
+  .btn:hover {
+    border-color: var(--brand);
+    color: var(--brand);
+  }
+
+  .btn-primary {
+    background-color: var(--brand);
+    border-color: var(--brand);
+    color: #ffffff;
+  }
+
+  .btn-primary:hover {
+    background-color: var(--brand-hover);
+    border-color: var(--brand-hover);
+    color: #ffffff;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .btn-primary {
+      color: #0b1220;
+    }
+
+    .btn-primary:hover {
+      color: #0b1220;
+    }
+  }
+
+  .card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 1.15rem 1.25rem;
+  }
+
+  .card h3 {
+    font-size: 1rem;
+    margin-block-end: 0.4rem;
+  }
+
+  .card p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.9375rem;
+  }
+
+  .callout {
+    background-color: var(--brand-tint);
+    border: 1px solid var(--border);
+    border-inline-start: 4px solid var(--brand);
+    border-radius: var(--radius-sm);
+    padding: 0.95rem 1.15rem;
+    margin-block: 1.25rem;
+    font-size: 0.95rem;
+  }
+
+  .callout p {
+    margin: 0;
+  }
+
+  .checklist {
+    padding-inline-start: 1.35rem;
+    margin-block: 0.75rem 0;
+  }
+
+  .checklist li:not(:last-child) {
+    margin-block-end: 0.5rem;
+  }
+
+  /* Copyable code blocks */
+  .code-block {
+    margin-block: 0.75rem 0;
+  }
+
+  .code-caption {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--muted);
+    margin-block-end: 0.4rem;
+  }
+
+  .copyable {
+    display: flex;
+    align-items: start;
+    gap: 0.5rem;
+  }
+
+  .copyable pre {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0.9rem 1rem;
+    background-color: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow-x: auto;
+  }
+
+  .copyable .copy {
+    position: relative;
+    flex: none;
+    order: 1;
+  }
+
+  @media (hover: hover) {
+    .copyable {
+      display: block;
+      position: relative;
+    }
+
+    .copyable pre {
+      padding-inline-end: 3.25rem;
+    }
+
+    .copyable .copy {
+      position: absolute;
+      inset-block-start: 0.5rem;
+      inset-inline-end: 0.5rem;
+    }
+
+    .copyable .copy-button {
+      opacity: 0.8;
+      transition: opacity 0.15s ease;
+    }
+
+    .copyable:hover .copy-button,
+    .copyable:focus-within .copy-button,
+    .copyable .copy-button:focus-visible,
+    .copyable .copy-button[data-copied],
+    .copyable .copy-button[data-failed] {
+      opacity: 1;
+    }
+  }
+
+  .copy-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 2rem;
+    min-block-size: 2rem;
+    padding: 0.25rem 0.45rem;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background-color: var(--bg);
+    color: var(--text);
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.8rem;
+  }
+
+  .copy-button:hover:not(:disabled) {
+    border-color: var(--brand);
+    color: var(--brand);
+  }
+
+  .copy-button .icon-check {
+    display: none;
+  }
+
+  .copy-button[data-copied] {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+
+  .copy-button[data-copied] .icon-copy {
+    display: none;
+  }
+
+  .copy-button[data-copied] .icon-check {
+    display: inline;
+  }
+
+  .copy-button[data-failed] {
+    border-color: var(--err);
+    color: var(--err);
+  }
+
+  .tip {
+    position: absolute;
+    inset-block-end: calc(100% + 0.35rem);
+    inset-inline-end: 0;
+    padding: 0.2rem 0.5rem;
+    border-radius: 5px;
+    background-color: var(--text);
+    color: var(--bg);
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+
+  .copy-button[data-copied] + .tip,
+  .copy-button[data-failed] + .tip {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .copy-button,
+    .tip {
+      transition: opacity 0.01s;
+    }
+  }
+
+  /* CLI table */
+  .table-wrap {
+    overflow-x: auto;
+    margin-block-start: 1rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: 0.9375rem;
+  }
+
+  th, td {
+    text-align: start;
+    padding: 0.65rem 0.9rem;
+    border-block-end: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  tr:last-child td {
+    border-block-end: 0;
+  }
+
+  thead th {
+    background-color: var(--surface);
+    font-weight: 600;
+  }
+
+  .muted {
+    color: var(--muted);
+  }
+}

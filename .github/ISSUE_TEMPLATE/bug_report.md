@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Create a report to help us improve Maestral2
 assignees: ''
 labels: bug
 ---
@@ -16,12 +16,11 @@ labels: bug
 
 **System:**
 <!--- Please complete the following information. --->
-<!--- To find the PyQt5 version, run `python3 -c "from PyQt5.Qt import PYQT_VERSION_STR; print(PYQT_VERSION_STR)"` --->
- - Maestral version:
- - Python version: 
- - OS: [e.g. Ubuntu]
- - Desktop environment: [e.g. Gnome 3.32]
- - PyQt version (for Linux GUI):
+ - Maestral2 version (`maestral --version`):
+ - Python version (`python --version`):
+ - Install method (e.g. `mamba` local package, `pip` from GitHub, macOS menu bar):
+ - OS & filesystem (e.g. macOS 15 APFS / APFSX, Ubuntu 24.04 ext4):
+ - Service manager / frontend (e.g. macOS menu bar + launchd, Linux systemd CLI):
 
 **Additional context**
-<!--- Add any other context about the problem here. --->
+<!--- Add any other context or relevant sanitized log lines about the problem here. --->

@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Maestral2 — Open-source Dropbox client for macOS and Linux</title>
+  <meta name="description" content="Maestral2 is an actively maintained open-source fork of archived Maestral — a lightweight Dropbox client for macOS and Linux targeting Python 3.14 and 3.15.">
+  <meta property="og:title" content="Maestral2 — Open-source Dropbox client for macOS and Linux">
+  <meta property="og:description" content="Actively maintained fork of archived Maestral with Python 3.14/3.15 support, native macOS menu bar, Linux inotify hardening, and data-safety fixes.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://agent-smith-architect.github.io/maestral2/">
+  <meta property="og:image" content="https://agent-smith-architect.github.io/maestral2/maestral.png">
+  <link rel="icon" type="image/png" href="maestral.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="copy.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="./">
+        <img src="maestral.png" alt="" width="28" height="28">
+        <span>Maestral2</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="nav-links">
+          <li><a href="#highlights">Highlights</a></li>
+          <li><a href="#install">Install</a></li>
+          <li><a href="#migrate">Migrate</a></li>
+          <li><a href="#cli">CLI</a></li>
+          <li><a href="#inotify-limits">Inotify Limits</a></li>
+          <li><a href="https://github.com/agent-smith-architect/maestral2">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <img
+          src="maestral.png"
+          alt="Maestral2 logo"
+          width="96"
+          height="96"
+          fetchpriority="high"
+        >
+        <div>
+          <span class="eyebrow">Actively maintained fork of archived Maestral · MIT</span>
+          <h1>Maestral2</h1>
+          <p class="lead">
+            A lightweight, open-source Dropbox client for macOS and Linux — continuing
+            <a href="https://github.com/samschott/maestral">Sam Schott's archived Maestral</a>
+            for Python 3.14 &amp; 3.15 with hardened sync reliability, a native macOS menu bar
+            companion, and drop-in compatibility with existing Maestral profiles.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/agent-smith-architect/maestral2">View on GitHub</a>
+            <a class="btn" href="https://github.com/agent-smith-architect/maestral2/releases">Releases</a>
+            <a class="btn" href="https://github.com/agent-smith-architect/maestral2/blob/main/CHANGELOG.md">Changelog</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="highlights" class="section">
+      <div class="wrap">
+        <h2>What's new in Maestral2</h2>
+        <div class="card-grid">
+          <article class="card">
+            <h3>Python 3.14 &amp; 3.15</h3>
+            <p>Modernized dependencies including current <code>dropbox</code> SDK and Click 8.2+ support, tested across Linux and Apple Silicon macOS.</p>
+          </article>
+          <article class="card">
+            <h3>Native macOS menu bar</h3>
+            <p>Lightweight Swift/AppKit companion (macOS 12+) showing sync status, storage usage, recent changes with Finder reveal, and issue details.</p>
+          </article>
+          <article class="card">
+            <h3>Data-safety hardening</h3>
+            <p>Stream-verified downloads, atomic updates, case/Unicode sibling collision protection on Linux and APFSX, and crash-safe SQLite WAL recovery.</p>
+          </article>
+          <article class="card">
+            <h3>Linux watcher resilience</h3>
+            <p>Kernel-side inotify filtering ignores read traffic to prevent queue overflows, with safe index reconciliation if events are ever lost.</p>
+          </article>
+          <article class="card">
+            <h3>Live <code>.mignore</code> &amp; symlinks</h3>
+            <p>Edits to <code>.mignore</code> reload automatically without restarting, and <code>ignore_symlinks</code> cleanly silences local symlink errors.</p>
+          </article>
+          <article class="card">
+            <h3>Drop-in migration</h3>
+            <p>Keeps the <code>maestral</code> CLI, config directory, and sync index format — switch from archived upstream Maestral without re-linking.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="wrap">
+        <h2>Installation</h2>
+        <p class="muted">
+          Requires Python 3.14 or 3.15 on macOS or Linux. Both the CLI command and Python package remain <code>maestral</code>.
+          The legacy PyPI release and Homebrew cask install the archived upstream version.
+        </p>
+
+        <div class="install-grid">
+          <div class="card">
+            <h3>Linux (mamba or pip)</h3>
+            <p>Install the latest release tag directly from GitHub into a Python 3.14 or 3.15 environment.</p>
+            <div class="code-block">
+              <div class="code-caption" id="cap-linux">Linux install with mamba</div>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-linux" aria-label="Copy Linux install commands">
+                    <span class="icon-copy" aria-hidden="true">Copy</span>
+                    <span class="icon-check" aria-hidden="true">✓</span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre role="region" aria-labelledby="cap-linux" tabindex="0"><code id="code-linux">mamba create -y -n maestral2 -c conda-forge python=3.14 pip
+mamba run -n maestral2 python -m pip install \
+  "git+https://github.com/agent-smith-architect/maestral2.git"
+mamba run -n maestral2 maestral --version</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>macOS Apple Silicon (mamba + menu bar)</h3>
+            <p>Build local conda packages from a clean tag checkout, then optionally install the native Swift menu bar app (macOS 12+).</p>
+            <div class="code-block">
+              <div class="code-caption" id="cap-macos">macOS build and menu bar install</div>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-macos" aria-label="Copy macOS install commands">
+                    <span class="icon-copy" aria-hidden="true">Copy</span>
+                    <span class="icon-check" aria-hidden="true">✓</span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre role="region" aria-labelledby="cap-macos" tabindex="0"><code id="code-macos">mamba create -y -n maestral-build --override-channels -c conda-forge rattler-build
+channel="$HOME/.local/share/maestral2/channel"
+mamba run -n maestral-build rattler-build build -r packaging/desktop-notifier -c conda-forge --output-dir "$channel"
+mamba run -n maestral-build rattler-build build -r packaging/maestral2 -c conda-forge --output-dir "$channel"
+mamba create -y -n py15 --override-channels -c "file://$channel" -c conda-forge python=3.15 maestral2
+mamba run -n py15 python macos/menubar/install.py --login</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="migrate" class="section">
+      <div class="wrap">
+        <h2>Migrating from archived upstream Maestral</h2>
+        <div class="callout">
+          <p><strong>Never run upstream Maestral, Maestral2, or the official Dropbox client on the same folder at the same time.</strong></p>
+        </div>
+        <ol class="checklist">
+          <li>Stop any running upstream daemon (<code>maestral stop</code>) and disable or uninstall the legacy Homebrew cask / PyPI install so only one <code>maestral</code> binary is on your <code>PATH</code>.</li>
+          <li>Install Maestral2 into a Python 3.14 or 3.15 environment (see above).</li>
+          <li>Start the daemon with <code>maestral start</code> — your existing profile, keychain token, <code>.mignore</code>, and SQLite sync index are reused automatically without re-linking.</li>
+          <li>If you use login autostart, refresh the service definition with <code>maestral autostart -Y</code> so launchd or systemd points at your Maestral2 environment.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="cli" class="section">
+      <div class="wrap">
+        <h2>Command-line reference</h2>
+        <p class="muted">Run <code>maestral --help</code> or <code>maestral COMMAND --help</code> for full options. Pass <code>-c NAME</code> to target a second Dropbox profile.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Command</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>maestral start</code> / <code>stop</code></td>
+                <td>Start (or run in foreground with <code>-f</code>) or stop the sync daemon.</td>
+              </tr>
+              <tr>
+                <td><code>maestral pause</code> / <code>resume</code></td>
+                <td>Pause or resume syncing without shutting down the daemon.</td>
+              </tr>
+              <tr>
+                <td><code>maestral status</code></td>
+                <td>Show account, storage usage, sync state, and sync error count.</td>
+              </tr>
+              <tr>
+                <td><code>maestral activity</code></td>
+                <td>Live view of active transfers first, followed by queued items.</td>
+              </tr>
+              <tr>
+                <td><code>maestral history -n 20 [PATH]</code></td>
+                <td>Show the last N completed sync events ordered by completion time.</td>
+              </tr>
+              <tr>
+                <td><code>maestral filestatus LOCAL_PATH</code></td>
+                <td>Check sync status of a single local file or folder.</td>
+              </tr>
+              <tr>
+                <td><code>maestral ls [-l] DROPBOX_PATH</code></td>
+                <td>List files and folders on Dropbox.</td>
+              </tr>
+              <tr>
+                <td><code>maestral excluded add|remove|list</code></td>
+                <td>Manage selective-sync excluded folders.</td>
+              </tr>
+              <tr>
+                <td><code>maestral autostart -Y|-N</code></td>
+                <td>Enable or disable starting the daemon automatically on login.</td>
+              </tr>
+              <tr>
+                <td><code>maestral config set ignore_symlinks true</code></td>
+                <td>Silently skip local symlinks instead of recording sync errors.</td>
+              </tr>
+              <tr>
+                <td><code>maestral log show</code> / <code>clear</code></td>
+                <td>Inspect or clear the daemon log.</td>
+              </tr>
+              <tr>
+                <td><code>maestral notify level|snooze</code></td>
+                <td>Configure desktop notification level or snooze for N minutes.</td>
+              </tr>
+              <tr>
+                <td><code>maestral config-files</code></td>
+                <td>List all configured Dropbox profiles and their config paths.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="inotify-limits" class="section">
+      <div class="wrap">
+        <h2>Linux inotify limits</h2>
+        <p class="muted">
+          Large Dropbox folders on Linux may exceed the kernel's default inotify watch limit.
+          Maestral2 filters read-only kernel events automatically, and if you see an <em>Inotify limit reached</em> error,
+          increase <code>fs.inotify.max_user_watches</code> (and optionally <code>max_user_instances</code>):
+        </p>
+        <div class="code-block">
+          <div class="code-caption" id="cap-inotify">Raise Linux inotify limits persistently</div>
+          <div class="copyable">
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-inotify" aria-label="Copy Linux inotify sysctl commands">
+                <span class="icon-copy" aria-hidden="true">Copy</span>
+                <span class="icon-check" aria-hidden="true">✓</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+            <pre role="region" aria-labelledby="cap-inotify" tabindex="0"><code id="code-inotify">printf 'fs.inotify.max_user_watches=524288\nfs.inotify.max_user_instances=1024\n' \
+  | sudo tee /etc/sysctl.d/99-maestral-inotify.conf
+sudo sysctl --system</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>
+        <strong>Maestral2</strong> is open-source software under the
+        <a href="https://github.com/agent-smith-architect/maestral2/blob/main/LICENSE.txt">MIT License</a>.
+        All original architecture credit belongs to <a href="https://github.com/samschott/maestral">Sam Schott</a>
+        and upstream Maestral contributors.
+      </p>
+    </div>
+  </footer>
+</body>
+</html>

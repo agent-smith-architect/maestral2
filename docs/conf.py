@@ -11,8 +11,8 @@ sys.path.insert(0, os.path.abspath("../src"))
 author = "Sam Schott"
 version = "2.3.3"
 release = version
-project = "Maestral"
-title = "Maestral API Documentation"
+project = "Maestral2"
+title = "Maestral2 API Documentation"
 copyright = f"{time.localtime().tm_year}, {author}"
 
 # -- General configuration -------------------------------------------------------------

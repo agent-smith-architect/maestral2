@@ -1,11 +1,11 @@
 
-Maestral Developer Documentation
-================================
+Maestral2 Developer Documentation
+=================================
 
-This documentation provides an API reference for the maestral daemon.
-It is built from the current dev branch and is intended for developers.
-For a user manual and an overview of Maestral's functionality, please
-refer to `maestral.app <https://maestral.app>`_.
+This documentation provides an API reference for the Maestral2 daemon.
+It is built from the current main branch and is intended for developers.
+For installation, migration, and CLI usage, please refer to the
+`Maestral2 website <https://agent-smith-architect.github.io/maestral2/>`_.
 
 .. toctree::
    :hidden:

@@ -2,6 +2,9 @@
 
 **Maestral2** is an actively maintained fork and continuation of [Sam Schott's archived Maestral](https://github.com/samschott/maestral) open-source Dropbox client (MIT license).
 
+- **Website & Quick Guide:** https://agent-smith-architect.github.io/maestral2/
+- **Releases & Changelog:** [Releases](https://github.com/agent-smith-architect/maestral2/releases) · [CHANGELOG.md](CHANGELOG.md)
+
 ## Fork & Continuation Notes
 
 Upstream `samschott/maestral` has been archived and is no longer maintained. **Maestral2** continues active maintenance and modernization with focus on:
@@ -44,7 +47,18 @@ or downloading a file if it already exists with the same content locally or in t
 
 ## Installation
 
-Install the fork from this repository in a Python 3.14 or 3.15 environment. The Python distribution and command are both named `maestral`. The legacy Maestral Homebrew cask and PyPI release install the upstream application.
+Install the fork from this repository in a Python 3.14 or 3.15 environment. The Python distribution and command are both named `maestral`. The legacy Maestral Homebrew cask and PyPI release install the archived upstream application.
+
+### Linux (mamba or pip)
+
+```sh
+mamba create -y -n maestral2 -c conda-forge python=3.14 pip
+mamba run -n maestral2 python -m pip install \
+  "git+https://github.com/agent-smith-architect/maestral2.git"
+mamba run -n maestral2 maestral --version
+```
+
+You can also install a specific release tag (for example `@v2.3.3`) or install directly into an existing Python 3.14/3.15 virtual environment with `pip`.
 
 ### Apple Silicon with mamba
 
@@ -69,6 +83,13 @@ mamba run -n py15 python macos/menubar/install.py --login
 ```
 
 On Linux, an installed `maestral-qt` frontend can be opened with `maestral gui`.
+
+### Migrating from archived upstream Maestral
+
+1. Stop any running upstream daemon (`maestral stop`) and uninstall or disable the legacy upstream PyPI package or Homebrew cask so only Maestral2 provides `maestral` on your `PATH`.
+2. Install Maestral2 into a Python 3.14 or 3.15 environment (see above).
+3. Start syncing with `maestral start` — existing profiles, keychain credentials, `.mignore` rules, and SQLite sync indexes are reused automatically without re-linking.
+4. If you use login autostart, refresh the service definition with `maestral autostart -Y` so launchd or systemd launches your Maestral2 environment.
 
 ## Usage
 
@@ -118,18 +139,14 @@ private      user@mycorp.org  ~/Library/Application Support/maestral/private.ini
 By default, the Dropbox folder names will contain the capitalised config-name in braces.
 In the above case, this will be "Dropbox (Personal)" and "Dropbox (Work)".
 
-A full documentation of the CLI is available on the
-[website](https://maestral.app/cli).
+A quick CLI reference and Linux inotify guide are available on the
+[Maestral2 website](https://agent-smith-architect.github.io/maestral2/#cli).
 
 ## Contribute
 
-There are multiple topics that could use your help. Some of them are easy, such as adding
-new CLI commands, others require more experience, such as packaging for non-macOS
-platforms. Look out for issues marked with "good first issue" or "help wanted".
+Issues and pull requests are welcome. Relevant resources:
 
-Relevant resources are:
-
-- [Maestral API docs](https://maestral.readthedocs.io)
+- [Maestral2 website & quick guide](https://agent-smith-architect.github.io/maestral2/)
 - [Dropbox API docs](https://www.dropbox.com/developers/documentation/http/documentation)
 - [Dropbox Python SDK docs](https://dropbox-sdk-python.readthedocs.io/en/latest/)
 
@@ -139,7 +156,7 @@ style and test format.
 ## System requirements
 
 - macOS or Linux with Python 3.14 or 3.15
-- The native macOS menu requires AppKit system symbols (macOS 11 or newer) and the Xcode Command Line Tools to compile it.
+- The native macOS menu requires macOS 12 or newer (AppKit system symbols and `Date.formatted`) and the Xcode Command Line Tools to compile it.
 - For the system tray icon on Linux:
   - [gnome-shell-extension-appindicator](https://github.com/ubuntu/gnome-shell-extension-appindicator)
     on Gnome 3.26 and higher
