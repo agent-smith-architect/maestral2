@@ -30,7 +30,7 @@ struct SyncState: Decodable {
     var symbol: String {
         if (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
         if paused == true { return "pause.circle" }
-        if connected == false || paused == nil { return "cloud.slash" }
+        if connected == false || paused == nil { return "icloud.slash" }
         if idle == true { return "checkmark.circle" }
         return "arrow.triangle.2.circlepath"
     }
