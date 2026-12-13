@@ -815,3 +815,31 @@ def test_log_show_follow_streams_and_rejects_external(
     assert res_follow.output == (
         "line-1 café\nline-2 🚀\nline-3\nline-4-rotated\nline-5-new\n"
     )
+
+
+def test_log_follow_exits_cleanly_after_reader_closes(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    log = tmp_path / "follow.log"
+    log.write_text("a short buffered write\n")
+    # Model a downstream command such as head exiting before the next write.
+    # Only a real interpreter shutdown exercises the final stdout flush.
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from maestral.cli.cli_maintenance import _follow_log; _follow_log(sys.argv[1])",
+                str(log),
+            ],
+            stdout=pipe,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+    assert result.returncode == 0, result.stderr
+    assert b"BrokenPipeError" not in result.stderr

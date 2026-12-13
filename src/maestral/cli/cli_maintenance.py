@@ -5,6 +5,7 @@ import codecs
 import io
 import logging
 import os
+import sys
 import textwrap
 import time
 from collections import deque
@@ -316,8 +317,13 @@ def _follow_log(
                 if first_open:
                     raise
                 time.sleep(poll_interval)
-    except (KeyboardInterrupt, BrokenPipeError):
+    except KeyboardInterrupt:
         return
+    except BrokenPipeError:
+        # Python flushes stdout again on exit. A closed reader would turn
+        # that final flush into a warning and exit status 120.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
 @log.command(name="show", help="View logs with a pager in the console.")
