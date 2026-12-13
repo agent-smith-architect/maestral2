@@ -18,6 +18,7 @@ struct SyncState: Decodable {
     var folder: String?
     var log: String?
     var starting: Bool?
+    var pausing: Bool?
     var paused: Bool?
     var connected: Bool?
     var idle: Bool?
@@ -29,9 +30,11 @@ struct SyncState: Decodable {
     var canStart: Bool?
     var errorDetail: String?
 
+    var inTransition: Bool { starting == true || pausing == true }
+
     var symbol: String {
         if errorDetail != nil || (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
-        if starting == true { return "clock" }
+        if inTransition { return "clock" }
         if paused == true { return "pause.circle" }
         if connected == false || paused == nil { return "icloud.slash" }
         if idle == true { return "checkmark.circle" }
@@ -120,7 +123,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func scheduleRefresh(soon: Bool = false) {
         timer?.invalidate()
-        let checking = soon || state.starting == true
+        let checking = soon || state.inTransition
         let refreshTimer = Timer(timeInterval: checking ? 3 : 30, repeats: false) { [weak self] _ in
             self?.request("status")
         }
@@ -227,7 +230,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         issues.title = hasError ? "Show Details…" : "\(count) sync issue" + (count == 1 ? "" : "s")
         issues.isHidden = !hasError && count == 0
         issues.isEnabled = hasError || state.issues?.isEmpty == false
-        toggle.isHidden = state.starting == true || (state.canStart != true && state.canToggle != true)
+        toggle.isHidden = state.inTransition || (state.canStart != true && state.canToggle != true)
         if state.canStart == true {
             toggle.title = "Start Sync Service"
         } else {

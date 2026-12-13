@@ -13,6 +13,9 @@ from maestral.daemon import CommunicationError, MaestralProxy, is_running, wait_
 from maestral.utils.appdirs import get_autostart_path, get_conf_path, get_log_path
 
 
+LINK_INSTRUCTIONS = "Run maestral auth link in Terminal"
+
+
 def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["/bin/launchctl", *args], check=False, capture_output=True, text=True, timeout=10
@@ -74,11 +77,14 @@ def main(action: str) -> None:
                 recent=state.get("recent"),
                 issues=state.get("issues"),
                 starting=state.get("starting"),
+                pausing=state.get("pausing"),
                 paused=state["paused"],
                 connected=state["connected"],
                 issueCount=state["issue_count"],
                 canToggle=state["can_toggle"] and (not state["paused"] or has_folder),
             )
+            if state.get("configured") is False and not state.get("starting") and not state["issue_count"]:
+                result.update(status=LINK_INSTRUCTIONS, usage=None, recent=[], canToggle=False)
     except CommunicationError:
         waiting = is_running(profile)
         if waiting:
@@ -91,7 +97,7 @@ def main(action: str) -> None:
         try:
             config.read(get_conf_path("maestral", f"{profile}.ini", create=False))
             if not waiting and config.get("auth", "account_id", fallback=None) == "":
-                result.update(status="Run maestral auth link in Terminal", canStart=False)
+                result.update(status=LINK_INSTRUCTIONS, canStart=False)
             path = config.get("sync", "path", fallback="")
             result["folder"] = path if os.path.isdir(path) else ""
         except OSError, configparser.Error:

@@ -39,6 +39,25 @@ def test_menu_offline_unlinked_profile(tmp_path: Path, capsys: pytest.CaptureFix
     launch.assert_not_called()
 
 
+def test_menu_reports_pending_pause_and_unlink(capsys: pytest.CaptureFixture[str]) -> None:
+    summary = {
+        "status": "Pausing...", "starting": False, "configured": True,
+        "paused": False, "pausing": True, "folder": "", "connected": True,
+        "can_toggle": False, "issue_count": 0,
+    }
+    with patch.object(bridge, "MaestralProxy") as proxy:
+        proxy.return_value.__enter__.return_value.get_status_summary.return_value = summary
+        bridge.main("status")
+        state = json.loads(capsys.readouterr().out)
+        assert state["pausing"] and not state["canToggle"]
+
+        summary.update(configured=False, pausing=False, connected=False, usage="old")
+        bridge.main("status")
+        state = json.loads(capsys.readouterr().out)
+        assert "maestral auth link" in state["status"]
+        assert not state["usage"] and state["recent"] == []
+
+
 def test_menu_action_error_includes_detail_and_log(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     log_file = tmp_path / "sync.log"
     log_file.touch()
