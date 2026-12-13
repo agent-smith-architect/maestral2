@@ -107,6 +107,18 @@ def test_activity_tree_failed_replaced() -> None:
     assert_tree_integrity(tree)
 
 
+def test_activity_snapshot_survives_batch_cleanup() -> None:
+    tree = ActivityTree()
+    tree.add(EVENT1)
+    with tree.batch() as track:
+        track(EVENT2)
+        before = tree.snapshot("/d0")
+    assert set(before) == {EVENT1, EVENT2}
+    assert tree.snapshot() == [EVENT1]
+    assert not tree.snapshot(EVENT2.dbx_path)
+    assert_tree_integrity(tree)
+
+
 def assert_in_tree(tree: ActivityTree, event: SyncEvent) -> None:
     assert event in tree.sync_events
     assert tree.has_path(event.dbx_path)

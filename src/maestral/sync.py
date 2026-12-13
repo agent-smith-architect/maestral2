@@ -538,6 +538,32 @@ class ActivityTree(ActivityNode):
         super().__init__(name="/")
         self._lock = RLock()
 
+    @contextmanager
+    def batch(self) -> Iterator[Callable[[SyncEvent], None]]:
+        """Track the events registered by one sync operation until its workers exit."""
+        registered: list[SyncEvent] = []
+
+        def track(event: SyncEvent) -> None:
+            self.add(event)
+            registered.append(event)
+
+        try:
+            yield track
+        finally:
+            # Workers discard completed events. An interrupted batch also leaves
+            # in-flight and never-started events behind. Keep real sync errors
+            # visible and remove by identity so concurrent retries are untouched.
+            with self._lock:
+                for event in registered:
+                    if event in self.sync_events and event.status is not SyncStatus.Failed:
+                        self.discard(event)
+
+    def snapshot(self, dbx_path: str = "/") -> list[SyncEvent]:
+        """Copy activity under the tree lock so readers can iterate outside it."""
+        with self._lock:
+            node = self.get_node(dbx_path)
+            return list(node.sync_events) if node else []
+
     def add(self, event: SyncEvent) -> None:
         with self._lock:
             parts = event.dbx_path.lstrip("/").split("/")
@@ -4077,68 +4103,68 @@ class SyncEngine:
         dir_moved: list[SyncEvent] = []
         other: defaultdict[int, list[SyncEvent]] = defaultdict(list)
 
-        for event in sync_events:
-            if self.is_excluded(event.local_path) or self.is_mignore(event):
-                continue
-            if (
-                self._ignore_symlinks
-                and event.symlink_target is not None
-                and not event.is_deleted
-                and not self.get_local_rev(event.dbx_path_lower)
-            ):
-                continue
+        with self.activity.batch() as track:
+            for event in sync_events:
+                if self.is_excluded(event.local_path) or self.is_mignore(event):
+                    continue
+                if (
+                    self._ignore_symlinks
+                    and event.symlink_target is not None
+                    and not event.is_deleted
+                    and not self.get_local_rev(event.dbx_path_lower)
+                ):
+                    continue
 
-            if event.is_deleted:
-                deleted.append(event)
-            elif event.is_directory and event.is_moved:
-                dir_moved.append(event)
-            else:
-                level = event.dbx_path.count("/")
-                other[level].append(event)
+                if event.is_deleted:
+                    deleted.append(event)
+                elif event.is_directory and event.is_moved:
+                    dir_moved.append(event)
+                else:
+                    level = event.dbx_path.count("/")
+                    other[level].append(event)
 
-            # Housekeeping.
-            self.activity.add(event)
+                track(event)
 
-        self._logger.debug("Filtered deleted events:\n%s", pf_repr(deleted))
-        self._logger.debug("Filtered dir moved events:\n%s", pf_repr(dir_moved))
-        self._logger.debug("Filtered other events:\n%s", pf_repr(other))
+            self._logger.debug("Filtered deleted events:\n%s", pf_repr(deleted))
+            self._logger.debug("Filtered dir moved events:\n%s", pf_repr(dir_moved))
+            self._logger.debug("Filtered other events:\n%s", pf_repr(other))
 
-        # Apply deleted events first, folder moved events second.
-        # Neither event type requires an actual upload.
-        if deleted:
-            self._logger.info("Uploading deletions...")
+            # Apply deleted events first, folder moved events second.
+            # Neither event type requires an actual upload.
+            if deleted:
+                self._logger.info("Uploading deletions...")
 
-        # Limit the entire batch. Metadata checks, folder creation and deletions
-        # can all hit Dropbox before a file transfer acquires its upload slot.
-        bound_create_remote = self._bind_current_cancel(self._create_remote_entry)
+            # Limit the entire batch. Metadata checks, folder creation and deletions
+            # can all hit Dropbox before a file transfer acquires its upload slot.
+            bound_create_remote = self._bind_current_cancel(self._create_remote_entry)
 
-        res = do_parallel(
-            bound_create_remote,
-            deleted,
-            on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
-            thread_name_prefix="maestral-upload-pool",
-            max_workers=self._max_parallel_uploads,
-        )
-        results.extend(res)
-
-        if dir_moved:
-            self._logger.info("Moving folders...")
-
-        for event in dir_moved:
-            self._logger.info(f"Moving {event.dbx_path_from}")
-            r = self._create_remote_entry(event)
-            results.append(r)
-
-        # Apply other events in parallel, processing each hierarchy level successively.
-        for level in sorted(other):
             res = do_parallel(
                 bound_create_remote,
-                other[level],
-                on_progress=lambda x, y: self._logger.info(f"Syncing ↑ {x}/{y}"),
+                deleted,
+                on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
                 thread_name_prefix="maestral-upload-pool",
                 max_workers=self._max_parallel_uploads,
             )
             results.extend(res)
+
+            if dir_moved:
+                self._logger.info("Moving folders...")
+
+            for event in dir_moved:
+                self._logger.info(f"Moving {event.dbx_path_from}")
+                r = self._create_remote_entry(event)
+                results.append(r)
+
+            # Apply other events in parallel, processing each hierarchy level successively.
+            for level in sorted(other):
+                res = do_parallel(
+                    bound_create_remote,
+                    other[level],
+                    on_progress=lambda x, y: self._logger.info(f"Syncing ↑ {x}/{y}"),
+                    thread_name_prefix="maestral-upload-pool",
+                    max_workers=self._max_parallel_uploads,
+                )
+                results.extend(res)
 
         self._clean_history()
 
@@ -5464,8 +5490,9 @@ class SyncEngine:
             if event.is_directory:
                 success = self._get_remote_folder(dbx_path)
             else:
-                self.activity.add(event)
-                e = self._create_local_entry(event)
+                with self.activity.batch() as track:
+                    track(event)
+                    e = self._create_local_entry(event)
                 success = e.status in (SyncStatus.Done, SyncStatus.Skipped)
 
             self._clear_caches()
@@ -5663,90 +5690,90 @@ class SyncEngine:
 
         new_excluded = self.excluded_items
 
-        for event in sync_events:
-            is_excluded = self.is_excluded_by_user(
-                event.dbx_path_lower
-            ) or self.is_excluded(event.dbx_path)
+        with self.activity.batch() as track:
+            for event in sync_events:
+                is_excluded = self.is_excluded_by_user(
+                    event.dbx_path_lower
+                ) or self.is_excluded(event.dbx_path)
 
-            if is_excluded:
-                if event.is_deleted:
-                    # Remove deleted item and its children from the excluded list,
-                    # except paths covered by active exclusion cleanup or
-                    # preserve_local protection so remote deletions never restore
-                    # staged private trees or silently un-exclude local siblings.
-                    new_excluded = {
-                        path
-                        for path in new_excluded
-                        if not is_equal_or_child(path, event.dbx_path_lower)
-                        or self.has_pending_excluded_cleanup_covering(path)
-                    }
+                if is_excluded:
+                    if event.is_deleted:
+                        # Remove deleted item and its children from the excluded list,
+                        # except paths covered by active exclusion cleanup or
+                        # preserve_local protection so remote deletions never restore
+                        # staged private trees or silently un-exclude local siblings.
+                        new_excluded = {
+                            path
+                            for path in new_excluded
+                            if not is_equal_or_child(path, event.dbx_path_lower)
+                            or self.has_pending_excluded_cleanup_covering(path)
+                        }
 
-            else:
-                level = event.dbx_path.count("/")
+                else:
+                    level = event.dbx_path.count("/")
 
-                if event.is_deleted:
-                    deleted[level].append(event)
-                elif event.is_file:
-                    files.append(event)
-                elif event.is_directory:
-                    folders[level].append(event)
+                    if event.is_deleted:
+                        deleted[level].append(event)
+                    elif event.is_file:
+                        files.append(event)
+                    elif event.is_directory:
+                        folders[level].append(event)
 
-                # Housekeeping.
-                self.activity.add(event)
+                    track(event)
 
-        removed_exclusions = self.excluded_items - new_excluded
-        self.excluded_items = new_excluded
-        if removed_exclusions:
-            self.update_pending_exclusions_for_include(new_excluded, removed_exclusions)
+            removed_exclusions = self.excluded_items - new_excluded
+            self.excluded_items = new_excluded
+            if removed_exclusions:
+                self.update_pending_exclusions_for_include(new_excluded, removed_exclusions)
 
-        bound_create_local = self._bind_current_cancel(self._create_local_entry)
+            bound_create_local = self._bind_current_cancel(self._create_local_entry)
 
-        # Apply deleted items.
-        if deleted:
-            self._logger.info("Applying deletions...")
+            # Apply deleted items.
+            if deleted:
+                self._logger.info("Applying deletions...")
 
-        for level in sorted(deleted):
+            for level in sorted(deleted):
+                res = do_parallel(
+                    bound_create_local,
+                    deleted[level],
+                    on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
+                    thread_name_prefix="maestral-download-pool",
+                )
+                results.extend(res)
+
+            # Create local folders, start with top-level and work your way down.
+            if folders:
+                self._logger.info("Creating folders...")
+
+            for level in sorted(folders):
+                res = do_parallel(
+                    bound_create_local,
+                    folders[level],
+                    on_progress=lambda x, y: self._logger.info(f"Creating folder {x}/{y}"),
+                    thread_name_prefix="maestral-download-pool",
+                )
+                results.extend(res)
+
+            # Prepare cache dir on the coordinating thread before dispatching parallel
+            # file downloads.
+            if files:
+                self.ensure_cache_dir_present()
+
+            # Apply created files.
             res = do_parallel(
                 bound_create_local,
-                deleted[level],
-                on_progress=lambda x, y: self._logger.info(f"Deleting {x}/{y}"),
+                files,
+                on_progress=lambda x, y: self._logger.info(f"Syncing ↓ {x}/{y}"),
                 thread_name_prefix="maestral-download-pool",
             )
             results.extend(res)
 
-        # Create local folders, start with top-level and work your way down.
-        if folders:
-            self._logger.info("Creating folders...")
-
-        for level in sorted(folders):
-            res = do_parallel(
-                bound_create_local,
-                folders[level],
-                on_progress=lambda x, y: self._logger.info(f"Creating folder {x}/{y}"),
-                thread_name_prefix="maestral-download-pool",
-            )
-            results.extend(res)
-
-        # Prepare cache dir on the coordinating thread before dispatching parallel
-        # file downloads.
-        if files:
-            self.ensure_cache_dir_present()
-
-        # Apply created files.
-        res = do_parallel(
-            bound_create_local,
-            files,
-            on_progress=lambda x, y: self._logger.info(f"Syncing ↓ {x}/{y}"),
-            thread_name_prefix="maestral-download-pool",
-        )
-        results.extend(res)
-
-        # Auto-reload .mignore rules live when .mignore changes remotely.
-        mignore_dbx_path = f"/{MIGNORE_FILE}"
-        if any(e.dbx_path_lower == mignore_dbx_path for e in results):
-            self._logger.info("Reloading %s rules after remote update", MIGNORE_FILE)
-            self.load_mignore_file()
-            self._prune_mignored_upload_errors()
+            # Auto-reload .mignore rules live when .mignore changes remotely.
+            mignore_dbx_path = f"/{MIGNORE_FILE}"
+            if any(e.dbx_path_lower == mignore_dbx_path for e in results):
+                self._logger.info("Reloading %s rules after remote update", MIGNORE_FILE)
+                self.load_mignore_file()
+                self._prune_mignored_upload_errors()
 
         self._clean_history()
 

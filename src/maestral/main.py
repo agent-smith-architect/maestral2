@@ -872,9 +872,9 @@ class Maestral:
             return FileStatus.Unwatched.value
 
         # Find any sync activity for the local path.
-        node = self.sync.activity.get_node(dbx_path_cased)
+        events = self.sync.activity.snapshot(dbx_path_cased)
 
-        if not node:
+        if not events:
             # Always return synced for the root folder in the absense of sync activity.
             if dbx_path_cased == "/":
                 return FileStatus.Synced.value
@@ -891,7 +891,7 @@ class Maestral:
         # Down are mutually exclusive because they are performed in alternating cycles.
         file_status = FileStatus.Synced
 
-        for event in node.sync_events:
+        for event in events:
             if event.status is SyncStatus.Syncing:
                 if event.direction is SyncDirection.Up:
                     return FileStatus.Uploading.value
@@ -921,7 +921,7 @@ class Maestral:
             return 2 if status is SyncStatus.Failed else 3
 
         # Take a snapshot before ordering. The activity tree stores an unordered set.
-        events = list(self.sync.activity.sync_events)
+        events = self.sync.activity.snapshot()
         events.sort(key=priority)
         return events[:limit]
 
