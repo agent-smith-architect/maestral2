@@ -111,6 +111,38 @@ def test_status_summary_uses_cached_connection_and_counts(m: Maestral, tmp_path:
         assert m.get_status_summary()["status"] == maestral.main.PAUSED
 
 
+def test_activity_limit_keeps_active_transfers_visible(m: Maestral) -> None:
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncEvent, SyncStatus
+
+    for i in range(5):
+        path = f"/file-{i}"
+        m.sync.activity.add(
+            SyncEvent(
+                direction=SyncDirection.Up,
+                item_type=ItemType.File,
+                dbx_path=path,
+                dbx_path_lower=path,
+                local_path=path,
+                change_type=ChangeType.Added,
+                sync_time=1.0,
+                status=SyncStatus.Queued,
+                size=10,
+                completed=0,
+            )
+        )
+
+    # Simulate a worker picking an item outside the visible portion of the set.
+    with patch.object(m, "_check_linked"):
+        events = m.get_activity(limit=None)
+        starting, active = events[-2:]
+        starting.status = active.status = SyncStatus.Syncing
+        active.completed = 5
+        assert m.get_activity(limit=1) == [active]
+        assert m.get_activity(limit=2) == [active, starting]
+        assert set(m.get_activity(limit=None)) == set(events)
+        assert m.get_activity(limit=0) == []
+
+
 def test_history_uses_sync_time_for_order_display_and_expiry(m: Maestral, tmp_path: Path) -> None:
     from time import time
 

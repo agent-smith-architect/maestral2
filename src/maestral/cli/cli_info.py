@@ -132,6 +132,8 @@ def activity(m: Maestral) -> None:
                     for event in sync_events:
                         if event.status is SyncStatus.Failed:
                             info = "! Sync Error"
+                        elif event.status is SyncStatus.Queued:
+                            info = f"{arrow[event.direction]} Queued"
                         else:
                             info = f"{arrow[event.direction]} {event.change_type.name}"
                         try:

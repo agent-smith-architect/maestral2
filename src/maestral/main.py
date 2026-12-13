@@ -877,12 +877,22 @@ class Maestral:
 
         :param limit: Maximum number of items to return. If None, all entries will be
             returned.
-        :returns: A lists of all sync events currently queued for or being uploaded or
-            downloaded with the events the furthest up in the queue coming first.
+        :returns: Current activity, with in-progress transfers ahead of queued items.
         :raises NotLinkedError: if no Dropbox account is linked.
         """
         self._check_linked()
-        return list(self.sync.activity.sync_events)[:limit]
+
+        def priority(event: SyncEvent) -> int:
+            status = event.status
+            if status is SyncStatus.Syncing:
+                # Some workers are still waiting for a transfer slot.
+                return 0 if event.completed else 1
+            return 2 if status is SyncStatus.Failed else 3
+
+        # Take a snapshot before ordering. The activity tree stores an unordered set.
+        events = list(self.sync.activity.sync_events)
+        events.sort(key=priority)
+        return events[:limit]
 
     def get_history(
         self, dbx_path: str | None = None, limit: int | None = 100

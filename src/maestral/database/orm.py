@@ -92,7 +92,8 @@ class Column(Generic[T, ST]):
         else:
             res = getattr(obj, self.private_name, self.default)
 
-        return cast(T | None, res)
+        # Avoid constructing a typing union on every column read.
+        return cast("T | None", res)
 
     def __set__(self, obj: Any, value: T) -> None:
         setattr(obj, self.private_name, value)
