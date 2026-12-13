@@ -68,17 +68,24 @@ def test_observer_event_filter_excludes_read_and_noise_events() -> None:
 def test_observer_schedule(m: Maestral, tmp_path: Path, supports_filter: bool) -> None:
     """Only request kernel-side filtering on watchdog versions that support it."""
 
-    def modern(handler, path, *, recursive=False, event_filter=None): ...
-    def legacy(handler, path, recursive=False): ...
+    def modern(
+        handler: FSEventHandler,
+        path: str,
+        *,
+        recursive: bool = False,
+        event_filter: list[type[FileSystemEvent]] | None = None,
+    ) -> None: ...
+    def legacy(handler: FSEventHandler, path: str, recursive: bool = False) -> None: ...
 
     m.sync.dropbox_path = str(tmp_path)
     with patch("maestral.manager.Observer") as observer_type:
         observer = observer_type.return_value
         observer.schedule = create_autospec(modern if supports_filter else legacy)
-        assert m.manager._create_observer() is observer
+        started = m.manager._create_observer()
         options = {"event_filter": m.sync.fs_events.observer_event_filter()} if supports_filter else {}
         observer.schedule.assert_called_once_with(m.sync.fs_events, str(tmp_path), recursive=True, **options)
         observer.start.assert_called_once_with()
+        assert started is observer
 
 
 def test_observer_schedule_error_stops_observer(m: Maestral) -> None:
