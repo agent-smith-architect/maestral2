@@ -8,12 +8,18 @@ from __future__ import annotations
 
 import os
 from os import path as osp
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from click.shell_completion import CompletionItem
 
 from .output import warn
+
+# Click 8.2 does not support subscripting ParamType at runtime.
+if TYPE_CHECKING:
+    _ParamType = click.ParamType[Any, Any]
+else:
+    _ParamType = click.ParamType
 
 # ==== Custom parameter types ==========================================================
 
@@ -26,7 +32,7 @@ from .output import warn
 #   when the object is used with prompt inputs.
 
 
-class DropboxPath(click.ParamType[Any, Any]):
+class DropboxPath(_ParamType):
     """A command line parameter representing a Dropbox path
 
     This parameter type provides custom shell completion for items inside the local
@@ -111,7 +117,7 @@ class DropboxPath(click.ParamType[Any, Any]):
         return completions
 
 
-class ConfigKey(click.ParamType[Any, Any]):
+class ConfigKey(_ParamType):
     """A command line parameter representing a config key
 
     This parameter type provides custom shell completion for existing config keys.
@@ -132,7 +138,7 @@ class ConfigKey(click.ParamType[Any, Any]):
         return [CompletionItem(key) for key in KEYS if key.startswith(incomplete)]
 
 
-class ConfigName(click.ParamType[Any, Any]):
+class ConfigName(_ParamType):
     """A command line parameter representing a Dropbox path
 
     This parameter type provides custom shell completion for existing config names.

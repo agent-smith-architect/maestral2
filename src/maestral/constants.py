@@ -72,6 +72,7 @@ EXCLUDED_DIR_NAMES = frozenset([".dropbox.cache", FILE_CACHE])
 
 # state messages
 IDLE = "Up to date"
+STARTING = "Starting sync..."
 SYNCING = "Syncing..."
 PAUSED = "Paused"
 CONNECTED = "Connected"

@@ -787,6 +787,7 @@ def start_maestral_daemon(
             log_to_stderr=log_to_stderr,
             event_loop=loop,
             shutdown_future=shutdown_future,
+            awaiting_startup=defer_ready,
         )
         rpc_facade = _create_rpc_facade(maestral_daemon)
 

@@ -20,6 +20,7 @@ import time
 import uuid
 from asyncio import AbstractEventLoop, Future
 from datetime import datetime, timezone
+from threading import Event
 from typing import Any
 from collections.abc import Collection, Iterator, Sequence
 
@@ -44,6 +45,7 @@ from .constants import (
     IS_LINUX,
     IS_MACOS,
     PAUSED,
+    STARTING,
     SYNCING,
     FileStatus,
 )
@@ -156,6 +158,7 @@ class Maestral:
     :param shutdown_future: Feature to set a result when shutdown is complete. Used to
         inform the caller if an API client calls :method:`shutdown_daemon`. The event
         loop associated with the Future must be the same as ``event_loop``.
+    :param awaiting_startup: The foreground launcher will start syncing after setup.
     """
 
     _external_log_handlers: Sequence[logging.Handler]
@@ -169,9 +172,17 @@ class Maestral:
         log_to_stderr: bool = False,
         event_loop: AbstractEventLoop | None = None,
         shutdown_future: Future[bool] | None = None,
+        *,
+        awaiting_startup: bool = False,
     ) -> None:
         # Check system compatibility.
         self._check_system_compatibility()
+
+        # The foreground daemon accepts status requests before the launcher
+        # finishes checking account access and calls start_sync.
+        self._setup_complete = Event()
+        if not awaiting_startup:
+            self._setup_complete.set()
 
         self._loop = event_loop
         self._config_name = validate_config_name(config_name)
@@ -652,7 +663,11 @@ class Maestral:
     def paused(self) -> bool:
         """Whether syncing is paused by the user (read only). Use :meth:`start_sync` and
         :meth:`stop_sync` to start and stop syncing, respectively."""
-        return not self.manager.autostart.is_set() and not self.sync.busy()
+        return (
+            self._setup_complete.is_set()
+            and not self.manager.autostart.is_set()
+            and not self.sync.busy()
+        )
 
     @property
     def running(self) -> bool:
@@ -673,6 +688,8 @@ class Maestral:
     def status(self) -> str:
         """The last status message (read only). This can be displayed as information to
         the user but should not be relied on otherwise."""
+        if not self._setup_complete.is_set():
+            return STARTING
         if self.paused:
             return PAUSED
         elif not self.connected:
@@ -688,11 +705,14 @@ class Maestral:
         """
         configured = bool(self._conf.get("auth", "account_id"))
         connected = configured and self.manager.connected
-        paused = self.paused
+        starting = not self._setup_complete.is_set()
+        paused = not starting and self.paused
         folder = self.sync.dropbox_path
         fatal = self.fatal_errors
         if fatal:
             status = fatal[0].title
+        elif starting:
+            status = STARTING
         elif paused:
             status = PAUSED
         elif not connected:
@@ -710,11 +730,12 @@ class Maestral:
             "status": status,
             "idle": status == IDLE and not issue_count,
             "usage": self._state.get("account", "usage"),
+            "starting": starting and not fatal,
             "paused": paused,
             "connected": connected,
             "folder": folder,
             "issue_count": issue_count,
-            "can_toggle": configured and bool(folder) and not fatal,
+            "can_toggle": configured and bool(folder) and not fatal and not starting,
         }
         if include_details and configured:
             summary["recent"] = [
@@ -1213,13 +1234,20 @@ class Maestral:
         :raises NotLinkedError: if no Dropbox account is linked.
         :raises NoDropboxDirError: if local Dropbox folder is not set up.
         """
-        self._check_linked()
-        self._check_dropbox_dir()
-
-        self.manager.start()
+        try:
+            self._check_linked()
+            self._check_dropbox_dir()
+            self.manager.start()
+        finally:
+            self._setup_complete.set()
 
     def wait_for_startup_preflight(self, timeout: float = 30.0) -> bool:
         """Waits for startup preflight checks (Dropbox folder, space, path-root guard)."""
+        if not self._setup_complete.is_set():
+            deadline = time.monotonic() + timeout
+            if not self._setup_complete.wait(timeout):
+                return False
+            timeout = max(0.0, deadline - time.monotonic())
         return self.manager.wait_for_startup_preflight(timeout=timeout)
 
     def stop_sync(self) -> None:
@@ -1227,6 +1255,7 @@ class Maestral:
         Stops all syncing threads if running. Call :meth:`start_sync` to restart
         syncing.
         """
+        self._setup_complete.set()
         self.manager.stop()
 
     def reset_sync_state(self) -> None:

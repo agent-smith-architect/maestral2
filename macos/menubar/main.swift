@@ -17,6 +17,7 @@ struct SyncState: Decodable {
     var status: String
     var folder: String?
     var log: String?
+    var starting: Bool?
     var paused: Bool?
     var connected: Bool?
     var idle: Bool?
@@ -29,6 +30,7 @@ struct SyncState: Decodable {
 
     var symbol: String {
         if (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
+        if starting == true { return "clock" }
         if paused == true { return "pause.circle" }
         if connected == false || paused == nil { return "icloud.slash" }
         if idle == true { return "checkmark.circle" }
@@ -164,6 +166,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         issues.title = "\(count) sync issue" + (count == 1 ? "" : "s")
         issues.isHidden = count == 0
         issues.isEnabled = state.issues?.isEmpty == false
+        toggle.isHidden = state.starting == true
         if state.canStart == true {
             toggle.title = "Start Sync Service"
         } else {

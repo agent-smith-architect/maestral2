@@ -157,3 +157,48 @@ def test_recent_changes_and_issues_are_bounded_and_keyring_free(m: Maestral, tmp
         assert [e.dbx_path for e in m.sync.get_history(limit=2)] == ["/change-5", "/change-6"]
         assert [e.dbx_path for e in m.sync.get_history("/change-0", limit=1)] == ["/change-0"]
     assert len(m.sync.get_history()) == 7
+
+
+def test_foreground_setup_is_not_a_user_pause(tmp_path: Path) -> None:
+    m = Maestral("foreground-test", awaiting_startup=True)
+    try:
+        m.set_conf("auth", "account_id", "configured")
+        m.sync.dropbox_path = str(tmp_path)
+        with patch.object(type(m.client), "linked", new_callable=PropertyMock) as linked:
+            state = m.get_status_summary(include_details=True)
+            assert state["starting"] and not state["paused"] and not state["idle"]
+            assert not state["can_toggle"]
+            assert m.status == state["status"] == maestral.main.STARTING
+            linked.assert_not_called()
+
+            # Before setup, even a zero-timeout poll must not query a stopped
+            # manager. After launch the manager owns the preflight result.
+            linked.return_value = True
+            with (
+                patch.object(m.manager, "start"),
+                patch.object(m.manager, "wait_for_startup_preflight", return_value=True) as preflight,
+            ):
+                assert not m.wait_for_startup_preflight(timeout=0)
+                preflight.assert_not_called()
+                m.start_sync()
+                assert m.wait_for_startup_preflight(timeout=5)
+                preflight.assert_called_once_with(timeout=5)
+
+        m.stop_sync()
+        state = m.get_status_summary()
+        assert state["paused"] and not state["starting"]
+        assert state["status"] == maestral.main.PAUSED
+        assert state["can_toggle"]
+    finally:
+        m.close()
+
+
+def test_failed_foreground_setup_releases_waiters() -> None:
+    m = Maestral("failed-setup", awaiting_startup=True)
+    try:
+        with pytest.raises(NotLinkedError):
+            m.start_sync()
+        assert not m.get_status_summary()["starting"]
+        assert not m.wait_for_startup_preflight(timeout=0)
+    finally:
+        m.close()

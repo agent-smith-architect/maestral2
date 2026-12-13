@@ -73,6 +73,7 @@ def main(action: str) -> None:
                 usage=state.get("usage"),
                 recent=state.get("recent"),
                 issues=state.get("issues"),
+                starting=state.get("starting"),
                 paused=state["paused"],
                 connected=state["connected"],
                 issueCount=state["issue_count"],

@@ -300,3 +300,32 @@ def test_leave_team_with_unjournaled_partial_move(m: Maestral, tmp_path: Path) -
     assert (staging / "pending.txt").read_text() == "also personal"
     assert m.get_state("account", "path_root_nsid") == "2"
     assert not os.path.exists(m.manager._migration_journal_path)
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_startup_respects_download_setting(m: Maestral, tmp_path: Path, download: bool) -> None:
+    """Upload-only startup keeps failed and interrupted downloads pending."""
+    mgr = m.manager
+    m.sync.dropbox_path = str(tmp_path)
+    m.set_conf("sync", "download", download)
+    m.set_conf("sync", "upload", True)
+    mgr.download_queue.put("/queued")
+    mgr.running.set()
+    with (
+        mock.patch.object(m.client, "get_space_usage"),
+        mock.patch.object(mgr, "check_and_update_path_root", return_value=False),
+        mock.patch.object(
+            type(m.sync), "download_errors", new_callable=mock.PropertyMock,
+            return_value=[mock.Mock(dbx_path_lower="/retry")],
+        ),
+        mock.patch.object(m.sync, "get_remote_item") as fetch,
+        mock.patch.object(m.sync, "download_sync_cycle") as pull,
+        mock.patch.object(m.sync, "upload_local_changes_while_inactive") as push,
+    ):
+        mgr.startup_worker(mgr.running, mgr.startup_completed, mgr.autostart)
+    assert mgr.startup_completed.is_set()
+    assert mgr.wait_for_startup_preflight(timeout=0)
+    assert fetch.call_args_list == ([mock.call("/retry"), mock.call("/queued")] if download else [])
+    assert pull.call_count == int(download)
+    assert mgr.download_queue.has_pending() is not download
+    push.assert_called_once_with()

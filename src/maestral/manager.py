@@ -1558,33 +1558,35 @@ class SyncManager:
                             startup_completed.set()
                             return
 
-                    # Retry failed downloads.
-                    if len(self.sync.download_errors) > 0:
-                        self._logger.info("Retrying failed syncs...")
+                    if self._conf.get("sync", "download"):
+                        # Retry failed downloads.
+                        errors = self.sync.download_errors
+                        if errors:
+                            self._logger.info("Retrying failed syncs...")
 
-                    for error in list(self.sync.download_errors):
+                        for error in errors:
+                            if not self._is_current_generation(gen, running):
+                                startup_completed.set()
+                                return
+                            self.sync.get_remote_item(error.dbx_path_lower)
+
+                        # Resume interrupted downloads.
+                        if self.download_queue.qsize() > 0:
+                            self._logger.info("Resuming interrupted syncs...")
+
+                        while self.download_queue.has_pending():
+                            if not self._is_current_generation(gen, running):
+                                startup_completed.set()
+                                return
+                            dbx_path = self.download_queue.get()
+                            self.sync.get_remote_item(dbx_path)
+                            self.download_queue.task_done(dbx_path)
+
                         if not self._is_current_generation(gen, running):
                             startup_completed.set()
                             return
-                        self.sync.get_remote_item(error.dbx_path_lower)
 
-                    # Resume interrupted downloads.
-                    if self.download_queue.qsize() > 0:
-                        self._logger.info("Resuming interrupted syncs...")
-
-                    while self.download_queue.has_pending():
-                        if not self._is_current_generation(gen, running):
-                            startup_completed.set()
-                            return
-                        dbx_path = self.download_queue.get()
-                        self.sync.get_remote_item(dbx_path)
-                        self.download_queue.task_done(dbx_path)
-
-                    if not self._is_current_generation(gen, running):
-                        startup_completed.set()
-                        return
-
-                    self.sync.download_sync_cycle()
+                        self.sync.download_sync_cycle()
 
                     if not self._is_current_generation(gen, running):
                         startup_completed.set()
