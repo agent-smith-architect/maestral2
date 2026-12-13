@@ -45,6 +45,7 @@ from typing import (
 
 # external imports
 import click
+import watchdog.events as _watchdog_events
 from pathspec import PathSpec
 from watchdog.events import (
     EVENT_TYPE_CREATED,
@@ -198,6 +199,24 @@ class _Ignore:
         )
 
 
+_EVENT_TYPE_EVENTS_LOST: str | None = getattr(
+    _watchdog_events, "EVENT_TYPE_EVENTS_LOST", None
+)
+_EVENTS_LOST_CLS: type[FileSystemEvent] | None = getattr(
+    _watchdog_events, "EventsLostEvent", None
+)
+_OBSERVER_EVENT_CLASSES: dict[tuple[bool, str], type[FileSystemEvent]] = {
+    (False, EVENT_TYPE_CREATED): FileCreatedEvent,
+    (False, EVENT_TYPE_DELETED): FileDeletedEvent,
+    (False, EVENT_TYPE_MODIFIED): FileModifiedEvent,
+    (False, EVENT_TYPE_MOVED): FileMovedEvent,
+    (True, EVENT_TYPE_CREATED): DirCreatedEvent,
+    (True, EVENT_TYPE_DELETED): DirDeletedEvent,
+    (True, EVENT_TYPE_MODIFIED): DirModifiedEvent,
+    (True, EVENT_TYPE_MOVED): DirMovedEvent,
+}
+
+
 class FSEventHandler(FileSystemEventHandler):
     """A local file event handler
 
@@ -236,6 +255,7 @@ class FSEventHandler(FileSystemEventHandler):
         super().__init__()
 
         self._enabled = False
+        self._events_lost = False
         self.has_events = Condition()
 
         self.file_event_types = file_event_types
@@ -246,10 +266,34 @@ class FSEventHandler(FileSystemEventHandler):
         self.ignore_symlinks = False
         self.local_file_event_queue = Queue()
 
+    def observer_event_filter(self) -> list[type[FileSystemEvent]]:
+        """
+        Returns the watchdog event classes consumed by this handler, plus
+        ``EventsLostEvent`` when supported by the installed ``watchdog`` version.
+        """
+        classes = [
+            cls
+            for is_dir, types in (
+                (False, self.file_event_types),
+                (True, self.dir_event_types),
+            )
+            for event_type in types
+            if (cls := _OBSERVER_EVENT_CLASSES.get((is_dir, event_type))) is not None
+        ]
+        if _EVENTS_LOST_CLS is not None:
+            classes.append(_EVENTS_LOST_CLS)
+        return classes
+
     @property
     def enabled(self) -> bool:
         """Whether queuing of events is enabled."""
         return self._enabled
+
+    @property
+    def events_lost(self) -> bool:
+        """Whether the watcher reported dropped events awaiting reconciliation."""
+        with self.has_events:
+            return self._events_lost
 
     def enable(self) -> None:
         """Turn on queueing of events."""
@@ -257,13 +301,41 @@ class FSEventHandler(FileSystemEventHandler):
 
     def disable(self) -> None:
         """Turn off queueing of new events and remove all events from queue."""
-        self._enabled = False
+        with self.has_events:
+            self._enabled = False
+            self._events_lost = False
 
-        while True:
-            try:
-                self.local_file_event_queue.get_nowait()
-            except Empty:
-                break
+            while True:
+                try:
+                    self.local_file_event_queue.get_nowait()
+                except Empty:
+                    break
+
+    def mark_events_lost(self) -> None:
+        """Records that watcher events were lost and wakes waiting upload workers."""
+        with self.has_events:
+            if not self._enabled:
+                return
+            self._events_lost = True
+            self.has_events.notify_all()
+
+    def consume_events_lost(self) -> bool:
+        """Atomically returns and clears the pending events-lost flag."""
+        with self.has_events:
+            lost = self._events_lost
+            self._events_lost = False
+            return lost
+
+    def drain_queued_events(self) -> list[FileSystemEvent]:
+        """Removes and returns all currently queued raw filesystem events."""
+        drained: list[FileSystemEvent] = []
+        with self.has_events:
+            while True:
+                try:
+                    drained.append(self.local_file_event_queue.get_nowait())
+                except Empty:
+                    break
+        return drained
 
     @contextmanager
     def ignore(
@@ -380,6 +452,16 @@ class FSEventHandler(FileSystemEventHandler):
         if not self._enabled:
             return
 
+        # Reconcile against the sync index if the observer reports lost events.
+        if (
+            _EVENTS_LOST_CLS is not None and isinstance(event, _EVENTS_LOST_CLS)
+        ) or (
+            _EVENT_TYPE_EVENTS_LOST is not None
+            and event.event_type == _EVENT_TYPE_EVENTS_LOST
+        ):
+            self.mark_events_lost()
+            return
+
         # Handle only whitelisted dir event types.
         if event.is_directory and event.event_type not in self.dir_event_types:
             return
@@ -446,10 +528,10 @@ class FSEventHandler(FileSystemEventHandler):
             to a timeout.
         """
         with self.has_events:
-            if self.local_file_event_queue.qsize() > 0:
+            if self._events_lost or self.local_file_event_queue.qsize() > 0:
                 return True
             self.has_events.wait(timeout)
-            return self.local_file_event_queue.qsize() > 0
+            return self._events_lost or self.local_file_event_queue.qsize() > 0
 
 
 class ActivityNode:
@@ -3516,12 +3598,18 @@ class SyncEngine:
 
     # ==== Upload sync =================================================================
 
-    def upload_local_changes_while_inactive(self) -> None:
+    def upload_local_changes_while_inactive(
+        self, *, extra_retry_paths_lower: Collection[str] = ()
+    ) -> None:
         """
         Collects changes while sync has not been running and uploads them to Dropbox.
-        Call this method when resuming sync.
+        Call this method when resuming sync or reconciling after watcher event loss.
         """
         with self.sync_lock:
+            # Consume any pre-scan event-loss marker before walking the filesystem so
+            # losses occurring DURING the walk remain armed for a follow-up pass.
+            self.fs_events.consume_events_lost()
+
             # Finish or hold back any interrupted selective-sync exclusion cleanups
             # before scanning so surviving items are never renamed or re-uploaded.
             self.resume_pending_excluded_deletions()
@@ -3530,9 +3618,11 @@ class SyncEngine:
             # so failed/interrupted edits older than `local_cursor` are explicitly retried.
             prior_upload_errors = self.upload_errors
             prior_pending_uploads = set(self._pending_uploads)
-            failed_upload_paths_lower = {
-                err.dbx_path_lower for err in prior_upload_errors
-            } | prior_pending_uploads
+            failed_upload_paths_lower = (
+                {err.dbx_path_lower for err in prior_upload_errors}
+                | prior_pending_uploads
+                | set(extra_retry_paths_lower)
+            )
 
             self._logger.info("Indexing local changes...")
 
@@ -3613,7 +3703,8 @@ class SyncEngine:
             del sync_events
             gc.collect()
 
-            self.local_cursor = local_cursor
+            if not self.fs_events.events_lost:
+                self.local_cursor = local_cursor
 
             self._clear_caches()
 
@@ -3850,6 +3941,36 @@ class SyncEngine:
         )
         return self.fs_events.wait_for_event(timeout)
 
+    def _reconcile_after_events_lost(self) -> None:
+        """
+        Safely reconciles local changes against the existing sync index after the
+        filesystem observer reports dropped events (e.g. Linux inotify queue overflow).
+        """
+        self._logger.warning(
+            "Local filesystem watcher dropped events; reconciling local folder against sync index."
+        )
+        drained = self.fs_events.drain_queued_events()
+        retry_paths_lower: set[str] = set()
+        for event in drained:
+            paths: tuple[str | bytes, ...] = (
+                (event.src_path, event.dest_path)
+                if isinstance(event, FileSystemMovedEvent)
+                else (event.src_path,)
+            )
+            for raw_path in paths:
+                if not raw_path:
+                    continue
+                try:
+                    retry_paths_lower.add(self.to_dbx_path_lower(raw_path))
+                except ValueError:
+                    continue
+
+        self.upload_local_changes_while_inactive(
+            extra_retry_paths_lower=retry_paths_lower
+        )
+        if self._is_cancelled():
+            raise CancelledError("Sync cancelled")
+
     def upload_sync_cycle(self) -> None:
         """
         Performs a full upload sync cycle by calling in order:
@@ -3861,6 +3982,9 @@ class SyncEngine:
         was interrupted, call :meth:`upload_local_changes_while_inactive` instead.
         """
         with self.sync_lock:
+            if self.fs_events.consume_events_lost():
+                self._reconcile_after_events_lost()
+                return
             if self._pending_excluded_deletions:
                 self.resume_pending_excluded_deletions()
             changes, cursor = self.list_local_changes()
@@ -3869,7 +3993,8 @@ class SyncEngine:
             conflicts = [e for e in changes if e.status is SyncStatus.Conflict]
             self.notify_user(conflicts)
 
-            self.local_cursor = cursor
+            if not self.fs_events.events_lost:
+                self.local_cursor = cursor
 
             # Free memory early to prevent fragmentation.
             del changes
@@ -3922,9 +4047,13 @@ class SyncEngine:
         sync_events = self._sync_events_from_fs_events(events)
 
         # Do not advance the durable local_cursor if events remain queued past the
-        # batch cap OR if consolidation enqueued a rescan; pausing before the queue
-        # drains must still detect those older modifications on the next startup scan.
-        if hit_batch_cap or not self.fs_events.local_file_event_queue.empty():
+        # batch cap OR if watcher event loss / consolidation requires reconciliation;
+        # pausing before the queue drains must still detect older modifications.
+        if (
+            hit_batch_cap
+            or self.fs_events.events_lost
+            or not self.fs_events.local_file_event_queue.empty()
+        ):
             local_cursor = prev_cursor
 
         # Free memory early to prevent fragmentation.
