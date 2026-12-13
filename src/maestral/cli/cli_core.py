@@ -180,7 +180,7 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
         return
 
     @convert_api_errors
-    def startup_dialog(*, check_fatal_errors: bool = False) -> None:
+    def startup_dialog(*, foreground_mode: bool = False) -> bool:
         try:
             wait_for_startup(config_name)
         except CommunicationError as exc:
@@ -188,11 +188,35 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
                 "Could not connect to Maestral daemon after startup."
             ) from exc
 
+        interactive = sys.stdin.isatty()
+
         with MaestralProxy(config_name) as m:
             if m.pending_link:
+                if not interactive:
+                    if foreground_mode:
+                        warn(
+                            "No Dropbox account linked. Run 'maestral auth link' "
+                            "interactively to link an account."
+                        )
+                        return False
+                    raise CliException(
+                        "No Dropbox account linked. Run 'maestral auth link' "
+                        "from an interactive terminal."
+                    )
                 link_dialog(m)
 
             if m.pending_dropbox_folder:
+                if not interactive:
+                    if foreground_mode:
+                        warn(
+                            "No Dropbox folder configured. Run 'maestral start' "
+                            "interactively to finish setup."
+                        )
+                        return False
+                    raise CliException(
+                        "No Dropbox folder configured. Run 'maestral start' "
+                        "from an interactive terminal."
+                    )
                 path = select_dbx_path_dialog(config_name, allow_merge=True)
 
                 while True:
@@ -229,28 +253,32 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
 
                 ok("Setup completed. Starting sync.")
 
-            m.start_sync()
-            if check_fatal_errors:
-                wait_preflight = getattr(m, "wait_for_startup_preflight", None)
-                if callable(wait_preflight):
-                    preflight_ok = bool(wait_preflight(timeout=30.0))
+            if foreground_mode:
+                complete_startup = getattr(m, "complete_startup_sync", None)
+                if callable(complete_startup):
+                    started = bool(complete_startup())
+                else:
+                    m.start_sync()
+                    started = True
+
+                if started:
+                    wait_preflight = getattr(m, "wait_for_startup_preflight", None)
+                    if callable(wait_preflight):
+                        wait_preflight(timeout=30.0)
                     if m.fatal_errors:
                         fatal = m.fatal_errors[0]
                         raise CliException(f"{fatal.title}. {fatal.message}")
-                    if not preflight_ok:
-                        raise CliException(
-                            "Startup preflight did not complete cleanly."
-                        )
-                elif m.fatal_errors:
-                    fatal = m.fatal_errors[0]
-                    raise CliException(f"{fatal.title}. {fatal.message}")
+            else:
+                m.start_sync()
+
+        return True
 
     if foreground:
         setup_error: list[BaseException] = []
 
         def foreground_setup() -> None:
             try:
-                startup_dialog(check_fatal_errors=True)
+                keep_running = startup_dialog(foreground_mode=True)
             except BaseException as exc:
                 if isinstance(exc, SystemExit) and exc.code in (None, 0):
                     return
@@ -264,6 +292,12 @@ def start(foreground: bool, verbose: bool, config_name: str) -> None:
                     stop_maestral_daemon_process(config_name)
             else:
                 SystemdNotifier().notify("READY=1")
+                if not keep_running:
+                    try:
+                        with MaestralProxy(config_name) as proxy:
+                            proxy.shutdown_daemon()
+                    except Exception:
+                        stop_maestral_daemon_process(config_name)
 
         setup_thread = threading.Thread(target=foreground_setup, daemon=True)
         setup_thread.start()
@@ -333,7 +367,8 @@ def gui(config_name: str) -> None:
 
     if len(gui_entry_points) == 0:
         raise CliException(
-            "No maestral GUI installed. Please run 'pip3 install maestral[gui]'."
+            "No Maestral GUI is installed. Maestral2 uses the CLI on Linux "
+            "and the native menu bar on macOS."
         )
 
     entry_point_names = [e.name for e in gui_entry_points]
@@ -444,11 +479,20 @@ def auth_unlink(yes: bool, config_name: str) -> None:
         yes = confirm("Are you sure you want unlink your account?", default=False)
 
     if yes:
+        from ..autostart import AutoStart
+        from ..exceptions import MaestralApiError
         from ..main import Maestral
 
         stop_daemon_with_cli_feedback(config_name)
         m = Maestral(config_name)
         m.unlink()
+
+        auto_start = AutoStart(config_name)
+        if auto_start.implementation:
+            try:
+                auto_start.disable()
+            except MaestralApiError as exc:
+                warn(f"Could not disable autostart: {exc.message}")
 
         ok("Unlinked Maestral.")
 

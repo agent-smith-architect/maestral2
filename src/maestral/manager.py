@@ -20,7 +20,7 @@ from threading import Event, Lock, RLock, Thread, current_thread
 from typing import Any, Concatenate, Generic, ParamSpec, TypeVar
 
 # local imports
-from . import __url__, notify
+from . import notify
 from .client import API_HOST
 from .config import MaestralConfig, MaestralState, PersistentMutableSet
 from .config.user import UserConfig
@@ -28,6 +28,7 @@ from .constants import (
     CONNECTED,
     CONNECTING,
     DISCONNECTED,
+    DOCS_URL,
     FILE_CACHE,
     IDLE,
     PAUSED,
@@ -381,7 +382,7 @@ class SyncManager:
                 except OSError:
                     max_user_watches, max_user_instances = 2**18, 2**9
 
-                url = f"{__url__}/docs/inotify-limits"
+                url = f"{DOCS_URL}/docs/inotify-limits/"
 
                 if exc.errno == errno.ENOSPC:
                     n_new = max(2**19, 2 * max_user_watches)
@@ -1412,11 +1413,14 @@ class SyncManager:
                     if has_changes:
                         self._logger.info(SYNCING)
                         self.sync.download_sync_cycle()
-                        self._logger.info(IDLE)
 
                         if not self._is_current_generation(gen, running):
                             return
                         self.sync.client.get_space_usage()
+
+                        if not self._is_current_generation(gen, running):
+                            return
+                        self._logger.info(IDLE)
 
         _free_memory()
 

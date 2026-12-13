@@ -276,3 +276,114 @@ def test_failed_foreground_setup_releases_waiters() -> None:
         assert not m.wait_for_startup_preflight(timeout=0)
     finally:
         m.close()
+
+
+def test_complete_startup_sync_respects_early_pause(tmp_path: Path) -> None:
+    m = Maestral("early-pause-test", awaiting_startup=True)
+    try:
+        m.set_conf("auth", "account_id", "configured")
+        m.sync.dropbox_path = str(tmp_path)
+        m.stop_sync()
+        with (
+            patch.object(type(m.client), "linked", new_callable=PropertyMock, return_value=True),
+            patch.object(m.manager, "start") as start,
+        ):
+            assert m.complete_startup_sync() is False
+            start.assert_not_called()
+        summary = m.get_status_summary()
+        assert summary["paused"] and not summary["starting"]
+        assert summary["status"] == maestral.main.PAUSED
+    finally:
+        m.close()
+
+
+def test_pausing_status_while_sync_busy_does_not_report_syncing(
+    m: Maestral, tmp_path: Path
+) -> None:
+    m.set_conf("auth", "account_id", "configured")
+    m.sync.dropbox_path = str(tmp_path)
+    m.manager.autostart.clear()
+    with (
+        patch.object(m.sync, "busy", return_value=True),
+        patch.object(m.manager, "connected", True),
+        patch.object(
+            m._log_handler_info_cache,
+            "get_last_message",
+            return_value=maestral.main.PAUSED,
+        ),
+    ):
+        assert m.pausing is True
+        assert m.paused is False
+        assert m.status == maestral.main.PAUSING
+        summary = m.get_status_summary()
+        assert summary["status"] == maestral.main.PAUSING
+        assert summary["pausing"] is True
+        assert summary["paused"] is False
+        assert summary["can_toggle"] is False
+
+
+def test_unlinked_daemon_reports_actionable_status(m: Maestral) -> None:
+    assert m.status == maestral.main.UNLINKED
+    summary = m.get_status_summary()
+    assert summary["configured"] is False
+    assert summary["status"] == maestral.main.UNLINKED
+    assert summary["paused"] is False
+    assert summary["connected"] is False
+    assert summary["can_toggle"] is False
+
+
+def test_history_case_insensitive_and_subtree_matching(m: Maestral, tmp_path: Path) -> None:
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncEvent, SyncStatus
+
+    for idx, path in enumerate(
+        (
+            "/Projects",
+            "/Projects/Report.txt",
+            "/Projects/Sub/Notes.md",
+            "/Projects2/Other.txt",
+        )
+    ):
+        m.sync._history_table.save(
+            SyncEvent(
+                direction=SyncDirection.Up,
+                item_type=ItemType.Folder if idx == 0 else ItemType.File,
+                dbx_path=path,
+                dbx_path_lower=path.lower(),
+                local_path=str(tmp_path / path.lstrip("/")),
+                change_type=ChangeType.Added,
+                sync_time=100.0 + idx,
+                status=SyncStatus.Done,
+                size=1,
+                completed=1,
+            )
+        )
+
+    assert [e.dbx_path for e in m.sync.get_history("/projects/report.txt")] == [
+        "/Projects/Report.txt"
+    ]
+    assert [e.dbx_path for e in m.sync.get_history("/PROJECTS/")] == [
+        "/Projects",
+        "/Projects/Report.txt",
+        "/Projects/Sub/Notes.md",
+    ]
+    assert [e.dbx_path for e in m.sync.get_history("projects/sub")] == [
+        "/Projects/Sub/Notes.md"
+    ]
+    assert len(m.sync.get_history("/")) == 4
+
+
+def test_parallel_worker_counts_clamped_to_at_least_one(m: Maestral) -> None:
+    from maestral.sync import SyncEngine, do_parallel
+
+    m.set_conf("app", "max_parallel_uploads", 0)
+    m.set_conf("app", "max_parallel_downloads", -3)
+    engine = SyncEngine(m.client)
+    try:
+        assert engine._max_parallel_uploads == 1
+        assert engine._parallel_up_semaphore._value == 1
+        assert engine._parallel_down_semaphore._value == 1
+    finally:
+        engine.close()
+
+    assert sorted(do_parallel(lambda x: x * 2, [1, 2, 3], max_workers=0)) == [2, 4, 6]
+    assert sorted(do_parallel(lambda x: x * 2, [1, 2], max_workers=-2)) == [2, 4]

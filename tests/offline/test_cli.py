@@ -1,5 +1,7 @@
 import logging
+from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from maestral.autostart import AutoStart
@@ -109,7 +111,7 @@ def test_filestatus(m: Maestral) -> None:
     assert "'/invalid-dir' does not exist" in result.output
 
 
-def test_autostart(m: Maestral) -> None:
+def test_autostart(m: Maestral, tmp_path: Path) -> None:
     autostart = AutoStart(m.config_name)
     autostart.disable()
 
@@ -119,14 +121,28 @@ def test_autostart(m: Maestral) -> None:
     assert result.exit_code == 0, result.output
     assert "disabled" in result.output
 
+    # Unlinked profile cannot enable autostart.
     result = runner.invoke(main, ["autostart", "-Y", "-c", m.config_name])
-
     if autostart.implementation:
+        assert result.exit_code == 1
+        assert "maestral auth link" in result.output
+        assert not autostart.enabled
+
+        # Linked profile without Dropbox folder cannot enable autostart.
+        m.set_conf("auth", "account_id", "test-account")
+        result = runner.invoke(main, ["autostart", "-Y", "-c", m.config_name])
+        assert result.exit_code == 1
+        assert "maestral start" in result.output
+        assert not autostart.enabled
+
+        # Linked and configured profile can enable autostart.
+        m.sync.dropbox_path = str(tmp_path)
+        result = runner.invoke(main, ["autostart", "-Y", "-c", m.config_name])
         if result.exit_code == 0:
             assert "Enabled" in result.output
             assert autostart.enabled
         else:
-            # TODO: be more specific here
+            # e.g. systemd user session unavailable in headless test container
             assert result.exception is not None
     else:
         assert "not supported" in result.output
@@ -298,3 +314,336 @@ def test_stopped_daemon_notification_settings(m: Maestral) -> None:
     result = runner.invoke(main, ["notify", "snooze", "20", "-c", m.config_name])
     assert result.exit_code == 1
     assert "daemon is not running" in result.output
+
+
+@pytest.mark.parametrize(
+    ("pending_link", "pending_folder", "expected_msg"),
+    [
+        (True, False, "maestral auth link"),
+        (False, True, "maestral start"),
+    ],
+)
+def test_foreground_start_unlinked_non_tty_exits_cleanly(
+    pending_link: bool, pending_folder: bool, expected_msg: str
+) -> None:
+    import threading
+    from unittest.mock import patch
+
+    import maestral.daemon as daemon_mod
+
+    ready_calls: list[str] = []
+    shutdown_called = threading.Event()
+
+    class _FakeSD:
+        def notify(self, msg: str) -> None:
+            ready_calls.append(msg)
+
+    class _FakeProxy:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.pending_link = pending_link
+            self.pending_dropbox_folder = pending_folder
+            self.fatal_errors: list[object] = []
+
+        def __enter__(self) -> _FakeProxy:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def shutdown_daemon(self) -> None:
+            shutdown_called.set()
+
+    def _fake_start_daemon(*args: object, **kwargs: object) -> None:
+        assert kwargs.get("defer_ready") is True
+        assert shutdown_called.wait(timeout=3)
+
+    with (
+        patch.object(daemon_mod, "is_running", return_value=False),
+        patch.object(daemon_mod, "wait_for_startup"),
+        patch.object(daemon_mod, "MaestralProxy", _FakeProxy),
+        patch.object(daemon_mod, "SystemdNotifier", _FakeSD),
+        patch.object(daemon_mod, "start_maestral_daemon", _fake_start_daemon),
+        patch("maestral.cli.cli_core.link_dialog", side_effect=AssertionError("TTY dialog")),
+        patch(
+            "maestral.cli.cli_core.select_dbx_path_dialog",
+            side_effect=AssertionError("TTY dialog"),
+        ),
+    ):
+        res = CliRunner().invoke(main, ["start", "-f"])
+
+    assert res.exit_code == 0, res.output
+    assert expected_msg in res.output
+    assert "READY=1" in ready_calls
+    assert shutdown_called.is_set()
+
+
+def test_auth_unlink_disables_autostart(m: Maestral) -> None:
+    from unittest.mock import Mock, patch
+
+    fake_autostart = Mock()
+    fake_autostart.implementation = "launchd"
+
+    with (
+        patch("maestral.cli.cli_core.stop_daemon_with_cli_feedback"),
+        patch("maestral.main.Maestral") as mock_maestral,
+        patch("maestral.autostart.AutoStart", return_value=fake_autostart),
+    ):
+        result = CliRunner().invoke(main, ["auth", "unlink", "-Y", "-c", m.config_name])
+
+    assert result.exit_code == 0, result.output
+    mock_maestral.return_value.unlink.assert_called_once_with()
+    fake_autostart.disable.assert_called_once_with()
+
+
+def test_gui_missing_message_omits_upstream_pypi_extra() -> None:
+    from unittest.mock import patch
+
+    with (
+        patch("importlib.metadata.entry_points", return_value=[]),
+        patch("maestral.cli.cli_core.sys.platform", "linux"),
+    ):
+        result = CliRunner().invoke(main, ["gui"])
+
+    assert result.exit_code == 1
+    assert "maestral[gui]" not in result.output
+    assert "CLI on Linux" in result.output
+
+
+def test_piped_history_ls_long_and_config_files_preserve_long_paths(
+    m: Maestral, tmp_path: Path
+) -> None:
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    from maestral.core import FileMetadata
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncEvent, SyncStatus
+
+    long_name = "very-long-client-folder-" + ("x" * 110) + ".pdf"
+    long_dbx_path = f"/Projects/2026/{long_name}"
+    runner = CliRunner()
+
+    with patch("maestral.daemon.MaestralProxy") as proxy:
+        p = proxy.return_value.__enter__.return_value
+        p.get_history.return_value = [
+            SyncEvent(
+                direction=SyncDirection.Up,
+                item_type=ItemType.File,
+                dbx_path=long_dbx_path,
+                dbx_path_lower=long_dbx_path.lower(),
+                local_path=str(tmp_path / long_name),
+                change_type=ChangeType.Added,
+                sync_time=1_700_000_000.0,
+                status=SyncStatus.Done,
+                size=10,
+                completed=10,
+            )
+        ]
+        res_hist = runner.invoke(main, ["history", "-c", m.config_name])
+        assert res_hist.exit_code == 0, res_hist.output
+        assert long_dbx_path in res_hist.output
+        assert "…" not in res_hist.output
+
+        p.list_folder_iterator.return_value = iter(
+            [
+                [
+                    FileMetadata(
+                        name=long_name,
+                        path_lower=long_dbx_path.lower(),
+                        path_display=long_dbx_path,
+                        id="id:1",
+                        client_modified=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        server_modified=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        rev="rev1",
+                        size=1024,
+                        symlink_target=None,
+                        shared=False,
+                        modified_by=None,
+                        is_downloadable=True,
+                        content_hash="0" * 64,
+                    )
+                ]
+            ]
+        )
+        p.excluded_status.return_value = "included"
+        res_ls = runner.invoke(main, ["ls", "-l", "-c", m.config_name])
+        assert res_ls.exit_code == 0, res_ls.output
+        assert long_name in res_ls.output
+        assert "…" not in res_ls.output
+
+    long_conf_path = str(tmp_path / ("nested_" * 20) / "maestral.ini")
+    with (
+        patch("maestral.config.list_configs", return_value=["maestral"]),
+        patch("maestral.config.MaestralConfig") as mock_conf,
+        patch("maestral.config.MaestralState") as mock_state,
+    ):
+        mock_conf.return_value.config_path = long_conf_path
+        mock_state.return_value.get.return_value = "user@example.com"
+        res_cf = runner.invoke(main, ["config-files"])
+    assert res_cf.exit_code == 0, res_cf.output
+    assert long_conf_path in res_cf.output
+    assert "…" not in res_cf.output
+
+
+def test_status_json_and_fatal_exit_code(m: Maestral, tmp_path: Path) -> None:
+    import json
+    from unittest.mock import patch
+
+    from maestral.exceptions import TokenRevokedError
+    from maestral.models import SyncDirection, SyncErrorEntry
+
+    runner = CliRunner()
+    with patch("maestral.daemon.MaestralProxy") as proxy:
+        p = proxy.return_value.__enter__.return_value
+        p.get_state.side_effect = lambda sec, key: {
+            ("account", "email"): "alice@example.com",
+            ("account", "type"): "basic",
+            ("account", "usage"): "10% of 2 GB used",
+        }[(sec, key)]
+        p.get_status_summary.return_value = {
+            "status": "Up to date",
+            "usage": "10% of 2 GB used",
+            "configured": True,
+            "starting": False,
+            "paused": False,
+            "pausing": False,
+            "connected": True,
+            "idle": True,
+            "folder": str(tmp_path),
+            "issue_count": 0,
+            "can_toggle": True,
+        }
+        p.sync_errors = []
+        p.fatal_errors = []
+
+        res_ok = runner.invoke(main, ["status", "--json", "-c", m.config_name])
+        assert res_ok.exit_code == 0, res_ok.output
+        data = json.loads(res_ok.output)
+        assert data["status"] == "Up to date"
+        assert data["account"]["email"] == "alice@example.com"
+        assert data["idle"] is True
+        assert data["fatal_errors"] == []
+
+        # Fatal error exits non-zero in both JSON and human modes.
+        p.fatal_errors = [TokenRevokedError("Token revoked", "Please relink.")]
+        p.sync_errors = [
+            SyncErrorEntry(
+                direction=SyncDirection.Up,
+                dbx_path="/bad.txt",
+                dbx_path_lower="/bad.txt",
+                local_path=str(tmp_path / "bad.txt"),
+                title="Sync error",
+                message="Failed",
+            )
+        ]
+        res_fatal_json = runner.invoke(main, ["status", "--json", "-c", m.config_name])
+        assert res_fatal_json.exit_code == 1
+        fatal_data = json.loads(res_fatal_json.output)
+        assert fatal_data["fatal_errors"][0]["title"] == "Token revoked"
+        assert fatal_data["sync_errors"][0]["dbx_path"] == "/bad.txt"
+
+        res_fatal_text = runner.invoke(main, ["status", "-c", m.config_name])
+        assert res_fatal_text.exit_code == 1
+        assert "Token revoked" in res_fatal_text.output
+
+
+def test_activity_reorders_active_first_and_uses_status_summary(m: Maestral) -> None:
+    from unittest.mock import PropertyMock, patch
+
+    from Pyro5.errors import ConnectionClosedError
+    from rich.progress import Progress
+
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncEvent, SyncStatus
+
+    def _ev(name: str, status: SyncStatus, completed: int = 0) -> SyncEvent:
+        return SyncEvent(
+            direction=SyncDirection.Up,
+            item_type=ItemType.File,
+            dbx_path=f"/{name}",
+            dbx_path_lower=f"/{name.lower()}",
+            local_path=f"/{name}",
+            change_type=ChangeType.Added,
+            sync_time=1.0,
+            status=status,
+            size=100,
+            completed=completed,
+        )
+
+    frame1 = [
+        _ev("a.bin", SyncStatus.Syncing, 50),
+        _ev("b.bin", SyncStatus.Queued),
+        _ev("c.bin", SyncStatus.Queued),
+    ]
+    frame2 = [
+        _ev("a.bin", SyncStatus.Syncing, 80),
+        _ev("c.bin", SyncStatus.Syncing, 20),
+        _ev("b.bin", SyncStatus.Queued),
+    ]
+    observed_orders: list[list[str]] = []
+    capture_next = False
+
+    orig_refresh = Progress.refresh
+
+    def _record_refresh(self: Progress) -> None:
+        nonlocal capture_next
+        if capture_next:
+            observed_orders.append([str(t.fields["filename"]) for t in self.tasks])
+            capture_next = False
+        orig_refresh(self)
+
+    def _mark_frame(_interval: float) -> None:
+        nonlocal capture_next
+        capture_next = True
+
+    with patch("maestral.daemon.MaestralProxy") as proxy:
+        p = proxy.return_value.__enter__.return_value
+        p.fatal_errors = []
+        type(p).status = PropertyMock(side_effect=AssertionError("activity read m.status"))
+        type(p).sync_errors = PropertyMock(side_effect=AssertionError("activity loaded full sync_errors"))
+        p.get_status_summary.return_value = {"status": "Syncing...", "issue_count": 2}
+        p.get_activity.side_effect = [frame1, frame2, ConnectionClosedError("done")]
+
+        with (
+            patch("maestral.cli.cli_info.time.sleep", side_effect=_mark_frame),
+            patch.object(Progress, "refresh", _record_refresh),
+        ):
+            res = CliRunner().invoke(main, ["activity", "-c", m.config_name])
+
+    assert res.exit_code == 0, res.output
+    assert observed_orders == [
+        ["a.bin", "b.bin", "c.bin"],
+        ["a.bin", "c.bin", "b.bin"],
+    ]
+
+
+def test_log_show_follow_streams_and_rejects_external(m: Maestral) -> None:
+    from unittest.mock import patch
+
+    logfile = get_log_path("maestral", f"{m.config_name}.log")
+    with open(logfile, "w", encoding="utf-8") as f:
+        f.write("line-1\n")
+
+    runner = CliRunner()
+    res_conflict = runner.invoke(main, ["log", "show", "-e", "-f", "-c", m.config_name])
+    assert res_conflict.exit_code == 1
+    assert "Cannot combine" in res_conflict.output
+
+    sleep_calls = 0
+
+    def _sleep_and_append(_interval: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 1:
+            with open(logfile, "a", encoding="utf-8") as f:
+                f.write("line-2\n")
+        elif sleep_calls == 2:
+            # Simulate log clear + new entry after truncation.
+            with open(logfile, "w", encoding="utf-8") as f:
+                f.write("line-3\n")
+        else:
+            raise KeyboardInterrupt
+
+    with patch("maestral.cli.cli_maintenance.time.sleep", side_effect=_sleep_and_append):
+        res_follow = runner.invoke(main, ["log", "show", "-f", "-c", m.config_name])
+
+    assert res_follow.exit_code == 0, res_follow.output
+    assert res_follow.output == "line-1\nline-2\nline-3\n"

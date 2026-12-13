@@ -1,3 +1,26 @@
+## Unreleased
+
+* Prevent `maestral start -f` from crash-looping under launchd or systemd when
+  sync is paused during startup, preflight waits on transient network/Dropbox
+  errors, or the profile is unlinked/incomplete.
+* Respect early `maestral pause` during foreground startup and report
+  `Pausing...` instead of `Syncing...` while an active sync cycle finishes
+  aborting.
+* Disable autostart on `maestral auth unlink`, require a linked and configured
+  profile for `maestral autostart -Y`, and report an actionable unlinked status
+  instead of `Connecting...`.
+* Log `Up to date` after post-download space usage checks so rate-limit wait
+  messages do not stick as the idle status, clamp parallel worker counts to at
+  least 1, and point inotify-limit errors to the live Maestral2 docs.
+* Improve CLI usability: avoid truncating piped paths in `history`, `ls -l`,
+  and `config-files`; preserve active-first ordering and summary IPC in
+  `activity`; add `status --json` and non-zero exit on fatal errors; make
+  `history PATH` case-insensitive and subtree-aware; and add `log show -f`.
+* Improve the native macOS menu bar: show transient action feedback and faster
+  startup polling, fix the initial offline-icon flash, preserve known folder
+  and log links with actionable error details on helper failures, identify the
+  app in Login Items, and avoid offering Start on unlinked profiles.
+
 ## v2.3.3
 
 * History and Recent Changes now use sync completion time. Downloading an
@@ -84,6 +107,33 @@
   restarts. The error message identifies the recovery journal and staging folder.
 * Shutdown releases background workers and detached daemons release caller pipes.
   Refreshing a macOS login job preserves locally configured log paths and throttling.
+
+## v2.2.0
+
+* Added a native macOS menu bar companion (`macos/menubar/`) that reads cached sync
+  status without triggering Keychain prompts.
+* Added Python 3.15 support, launchd supervision (`KeepAlive` for abnormal exits),
+  and daemon/migration hardening.
+
+## v2.1.1
+
+* Fixed macOS Python 3.14+ event loop integration (`RubiconEventLoop`), canonical
+  case-path resolution for directories via `F_GETPATH`, and `to_existing_unnormalized_path()`
+  normalization handling.
+
+## v2.1.0
+
+* Fixed `max_parallel_downloads` config lookup, enabled SQLite WAL mode and safer
+  corrupt-DB recovery, eliminated async-batch CPU busy-spins, and hardened detached
+  daemon spawning and lock FD handling.
+* Added live `.mignore` auto-reload, opt-in `sync.ignore_symlinks`, and `pathspec>=1.0.0`
+  compatibility.
+
+## v2.0.0
+
+* Initial Maestral2 fork of archived `samschott/maestral` (MIT license preserved),
+  targeting Python 3.14+, Dropbox SDK 12.2+, Ruff linting, strict mypy, special-file
+  skipping, and Linux systemd/walk reliability fixes.
 
 ## v1.9.6
 

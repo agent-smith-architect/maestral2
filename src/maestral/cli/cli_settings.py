@@ -37,6 +37,17 @@ def autostart(yes: bool, no: bool, config_name: str) -> None:
 
     if yes or no:
         if yes:
+            from ..config import MaestralConfig
+
+            conf = MaestralConfig(config_name)
+            if not conf.get("auth", "account_id"):
+                raise CliException(
+                    "No Dropbox account linked. Run 'maestral auth link' first."
+                )
+            if not conf.get("sync", "path"):
+                raise CliException(
+                    "No Dropbox folder configured. Run 'maestral start' first."
+                )
             auto_start.enable()
             ok("Enabled start on login.")
         else:

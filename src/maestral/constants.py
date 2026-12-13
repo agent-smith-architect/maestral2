@@ -74,7 +74,9 @@ EXCLUDED_DIR_NAMES = frozenset([".dropbox.cache", FILE_CACHE])
 IDLE = "Up to date"
 STARTING = "Starting sync..."
 SYNCING = "Syncing..."
+PAUSING = "Pausing..."
 PAUSED = "Paused"
+UNLINKED = "Account not linked — run 'maestral auth link'"
 CONNECTED = "Connected"
 DISCONNECTED = "Connection lost"
 CONNECTING = "Connecting..."
@@ -101,4 +103,5 @@ IS_LINUX = platform.system() == "Linux"
 DROPBOX_APP_KEY = os.environ.get("MAESTRAL_DROPBOX_APP_KEY") or "2jmbq42w7vof78h"
 
 # urls
+DOCS_URL = "https://agent-smith-architect.github.io/maestral2"
 GITHUB_RELEASES_API = "https://api.github.com/repos/agent-smith-architect/maestral2/releases"

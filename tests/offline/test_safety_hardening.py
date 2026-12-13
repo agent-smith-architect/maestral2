@@ -2972,19 +2972,25 @@ def test_persistent_mutable_set_discard_absent_does_not_write_state(
         assert save_spy.call_count == 0
 
 
-def test_foreground_start_fails_on_preflight_timeout_without_ready(
+def test_foreground_start_survives_non_fatal_preflight_and_fails_on_fatal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from click.testing import CliRunner
 
     from maestral.cli import main as cli_main
+    from maestral.exceptions import NoDropboxDirError
 
+    # Case 1: Non-fatal preflight False (e.g. user pause or transient 5xx/offline
+    # timeout with empty fatal_errors) sends READY=1 and keeps the daemon running.
     ready_calls: list[str] = []
+    ready_seen = threading.Event()
     shutdown_called = threading.Event()
 
     class _FakeSD:
         def notify(self, msg: str) -> None:
             ready_calls.append(msg)
+            if msg == "READY=1":
+                ready_seen.set()
 
     class _FakeProxyTimeout:
         pending_link = False
@@ -3008,9 +3014,9 @@ def test_foreground_start_fails_on_preflight_timeout_without_ready(
         def shutdown_daemon(self) -> None:
             shutdown_called.set()
 
-    def _fake_start_daemon(*args: Any, **kwargs: Any) -> None:
+    def _fake_start_daemon_ok(*args: Any, **kwargs: Any) -> None:
         assert kwargs.get("defer_ready") is True
-        assert shutdown_called.wait(timeout=3)
+        assert ready_seen.wait(timeout=3)
 
     import maestral.daemon as daemon_mod
 
@@ -3018,10 +3024,31 @@ def test_foreground_start_fails_on_preflight_timeout_without_ready(
     monkeypatch.setattr(daemon_mod, "wait_for_startup", lambda _c: None)
     monkeypatch.setattr(daemon_mod, "MaestralProxy", _FakeProxyTimeout)
     monkeypatch.setattr(daemon_mod, "SystemdNotifier", _FakeSD)
-    monkeypatch.setattr(daemon_mod, "start_maestral_daemon", _fake_start_daemon)
+    monkeypatch.setattr(daemon_mod, "start_maestral_daemon", _fake_start_daemon_ok)
 
     res = CliRunner().invoke(cli_main, ["start", "-f"])
-    assert res.exit_code != 0
+    assert res.exit_code == 0, res.output
+    assert "READY=1" in ready_calls
+    assert not shutdown_called.is_set()
+
+    # Case 2: Fatal error during preflight shuts down daemon without READY=1.
+    ready_calls.clear()
+    shutdown_called.clear()
+
+    class _FakeProxyFatal(_FakeProxyTimeout):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.fatal_errors = [NoDropboxDirError("Missing folder", "Recreate folder")]
+
+    def _fake_start_daemon_fail(*args: Any, **kwargs: Any) -> None:
+        assert kwargs.get("defer_ready") is True
+        assert shutdown_called.wait(timeout=3)
+
+    monkeypatch.setattr(daemon_mod, "MaestralProxy", _FakeProxyFatal)
+    monkeypatch.setattr(daemon_mod, "start_maestral_daemon", _fake_start_daemon_fail)
+
+    res_fatal = CliRunner().invoke(cli_main, ["start", "-f"])
+    assert res_fatal.exit_code != 0
+    assert "Missing folder" in res_fatal.output
     assert "READY=1" not in ready_calls
 
 

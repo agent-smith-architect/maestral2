@@ -140,7 +140,7 @@ class SyncEvent(Model):
     path_display attribute of Dropbox metadata.
     """
 
-    dbx_path_lower = NonNullColumn(SqlPath())
+    dbx_path_lower = NonNullColumn(SqlPath(), index=True)
     """
     Dropbox path of the item to sync. If the sync represents a move operation, this will
     be the destination path. This is normalised as the path_lower attribute of Dropbox

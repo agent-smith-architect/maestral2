@@ -5,6 +5,9 @@ import io
 import logging
 import os
 import textwrap
+import time
+from collections import deque
+from contextlib import ExitStack
 from os import path as osp
 from typing import TYPE_CHECKING, Any, cast
 
@@ -271,18 +274,69 @@ def log() -> None:
     pass
 
 
+def _follow_log(
+    log_file: str, *, initial_lines: int = 50, poll_interval: float = 0.2
+) -> None:
+    """Streams recent and newly appended lines from ``log_file`` until interrupted."""
+    with ExitStack() as stack:
+        f = stack.enter_context(open(log_file, encoding="utf-8", errors="replace"))
+        stat_info = os.fstat(f.fileno())
+        file_id = (stat_info.st_dev, stat_info.st_ino)
+        recent = deque(f, maxlen=initial_lines)
+        if recent:
+            click.echo("".join(recent), nl=False)
+        try:
+            while True:
+                chunk = f.read()
+                if chunk:
+                    click.echo(chunk, nl=False)
+                    continue
+                try:
+                    cur = os.stat(log_file)
+                except FileNotFoundError:
+                    time.sleep(poll_interval)
+                    continue
+                if (cur.st_dev, cur.st_ino) != file_id:
+                    new_f = stack.enter_context(
+                        open(log_file, encoding="utf-8", errors="replace")
+                    )
+                    f.close()
+                    f = new_f
+                    file_id = (cur.st_dev, cur.st_ino)
+                    continue
+                if cur.st_size < f.tell():
+                    f.seek(0)
+                    continue
+                time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            return
+
+
 @log.command(name="show", help="View logs with a pager in the console.")
 @click.option(
     "--external", "-e", is_flag=True, default=False, help="Open logs in a GUI."
 )
+@click.option(
+    "--follow", "-f", is_flag=True, default=False, help="Follow log output as it grows."
+)
 @existing_config_option
-def log_show(external: bool, config_name: str) -> None:
+def log_show(external: bool, follow: bool, config_name: str) -> None:
     from ..utils.appdirs import get_log_path
+
+    if external and follow:
+        raise CliException("Cannot combine '--external' and '--follow'.")
 
     log_file = get_log_path("maestral", config_name + ".log")
 
     if external:
         res = click.launch(log_file)
+    elif follow:
+        try:
+            _follow_log(log_file)
+        except OSError:
+            res = 1
+        else:
+            res = 0
     else:
         try:
             with open(log_file) as f:

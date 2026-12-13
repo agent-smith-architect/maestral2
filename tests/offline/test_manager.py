@@ -329,3 +329,59 @@ def test_startup_respects_download_setting(m: Maestral, tmp_path: Path, download
     assert pull.call_count == int(download)
     assert mgr.download_queue.has_pending() is not download
     push.assert_called_once_with()
+
+
+def test_download_worker_logs_idle_after_space_usage_rate_limit(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Rate-limit waits during post-download get_space_usage do not stick after IDLE."""
+    from maestral.constants import IDLE
+
+    mgr = m.manager
+    m.sync.dropbox_path = str(tmp_path)
+    mgr.running.set()
+    mgr.startup_completed.set()
+
+    def _space_usage_with_rate_limit() -> None:
+        m._logger.info("Dropbox requested a 15-second wait")
+
+    def _wait_once(_cursor: str) -> bool:
+        if _wait_once.called:
+            mgr.running.clear()
+            return False
+        _wait_once.called = True
+        return True
+
+    _wait_once.called = False  # type: ignore[attr-defined]
+
+    with (
+        mock.patch.object(m.sync, "wait_for_remote_changes", side_effect=_wait_once),
+        mock.patch.object(mgr, "check_and_update_path_root", return_value=False),
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
+        mock.patch.object(m.sync, "download_sync_cycle"),
+        mock.patch.object(
+            m.client, "get_space_usage", side_effect=_space_usage_with_rate_limit
+        ),
+    ):
+        mgr.download_worker(mgr.running, mgr.startup_completed, mgr.autostart)
+
+    assert m._log_handler_info_cache.get_last_message() == IDLE
+
+
+def test_inotify_error_links_to_maestral2_docs(m: Maestral, tmp_path: Path) -> None:
+    import errno
+
+    from maestral.constants import DOCS_URL
+    from maestral.exceptions import InotifyError
+
+    m.sync.dropbox_path = str(tmp_path)
+    fake_observer = mock.Mock()
+    fake_observer.emitters = []
+    fake_observer.start.side_effect = OSError(errno.ENOSPC, "No space left on device")
+    fake_observer.is_alive.return_value = False
+    with (
+        mock.patch("maestral.manager.Observer", return_value=fake_observer),
+        pytest.raises(InotifyError) as exc_info,
+    ):
+        m.manager._create_observer()
+    assert f"{DOCS_URL}/docs/inotify-limits/" in exc_info.value.message

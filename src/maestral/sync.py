@@ -717,9 +717,13 @@ class SyncEngine:
 
         self.desktop_notifier = desktop_notifier
 
-        max_parallel_downloads = self._conf.get("app", "max_parallel_downloads")
+        max_parallel_downloads = max(
+            1, int(self._conf.get("app", "max_parallel_downloads"))
+        )
         self._parallel_down_semaphore = threading.Semaphore(max_parallel_downloads)
-        self._max_parallel_uploads = self._conf.get("app", "max_parallel_uploads")
+        self._max_parallel_uploads = max(
+            1, int(self._conf.get("app", "max_parallel_uploads"))
+        )
         self._parallel_up_semaphore = threading.Semaphore(self._max_parallel_uploads)
 
         # Data structures for internal communication.
@@ -2350,10 +2354,13 @@ class SyncEngine:
         """Return matching sync events in chronological order, oldest first."""
         with self._database_access():
             query: Query
-            if dbx_path is None:
+            if dbx_path is None or dbx_path.rstrip("/") == "":
                 query = AllQuery()
             else:
-                query = MatchQuery(SyncEvent.dbx_path, dbx_path)
+                normalized = normalize(
+                    dbx_path if dbx_path.startswith("/") else f"/{dbx_path}"
+                )
+                query = PathTreeQuery(SyncEvent.dbx_path_lower, normalized)
 
             # A file may have been modified years before it was synced.
             if limit and limit > 0:
@@ -7507,7 +7514,11 @@ def do_parallel(
     if total == 0:
         return
 
-    workers = NUM_THREADS if max_workers is None else min(NUM_THREADS, max_workers)
+    workers = (
+        NUM_THREADS
+        if max_workers is None
+        else max(1, min(NUM_THREADS, int(max_workers)))
+    )
     max_in_flight = max(workers * 4, 16)
     args_iter = iter(zip(*iterables))
 
