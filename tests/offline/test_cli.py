@@ -257,3 +257,16 @@ def test_log_clear(m: Maestral) -> None:
         log_content = f.read()
 
     assert log_content == ""
+
+
+def test_history_limit(m: Maestral) -> None:
+    from unittest.mock import patch
+
+    runner = CliRunner()
+    with patch("maestral.daemon.MaestralProxy") as proxy:
+        history = proxy.return_value.__enter__.return_value.get_history
+        result = runner.invoke(main, ["history", "-c", m.config_name, "-n", "3"])
+        assert result.exit_code == 0, result.output
+        history.assert_called_once_with(None, limit=3)
+        result = runner.invoke(main, ["history", "-c", m.config_name, "--limit", "0"])
+        assert result.exit_code == 2

@@ -3763,7 +3763,7 @@ def test_remote_tombstone_preserves_nfc_and_nfd_sibling_directories_and_fails_cl
     nfc_dir = Path(sync.dropbox_path) / "caf\u00e9"
     nfd_dir = Path(sync.dropbox_path) / "cafe\u0301"
     nfc_dir.mkdir()
-    nfd_dir.mkdir()
+    nfd_dir.mkdir(exist_ok=True)
     if os.lstat(nfc_dir).st_ino == os.lstat(nfd_dir).st_ino:
         pytest.skip("Filesystem normalizes NFC and NFD directories")
 
@@ -4335,7 +4335,7 @@ def test_double_dot_prefix_nfc_nfd_sibling_dirs_preserved_on_remote_tombstone(
     nfc_dir = Path(sync.dropbox_path) / "..caf\u00e9"
     nfd_dir = Path(sync.dropbox_path) / "..cafe\u0301"
     nfc_dir.mkdir()
-    nfd_dir.mkdir()
+    nfd_dir.mkdir(exist_ok=True)
     if os.lstat(nfc_dir).st_ino == os.lstat(nfd_dir).st_ino:
         pytest.skip("Filesystem normalizes NFC and NFD directories")
 
@@ -7073,6 +7073,7 @@ def test_special_files_skipped_in_excluded_and_deleted_dirs(
 ) -> None:
     """Sockets and FIFOs inside excluded/deleted dirs are skipped cleanly without hanging or wedging."""
     import socket
+    from contextlib import chdir
 
     dbx = tmp_path / "dbx_special"
     dbx.mkdir()
@@ -7089,7 +7090,9 @@ def test_special_files_skipped_in_excluded_and_deleted_dirs(
     sock_p = excl / "ipc.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        srv.bind(str(sock_p))
+        # The test directory alone can exceed the platform socket path limit.
+        with chdir(excl):
+            srv.bind(sock_p.name)
         # Excluding folder with regular file + FIFO + socket deletes regular file and skips special files cleanly.
         m.exclude_items("/with_special")
         assert "/with_special" in m.sync.excluded_items

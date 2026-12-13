@@ -102,5 +102,58 @@ def test_status_summary_uses_cached_connection_and_counts(m: Maestral, tmp_path:
             assert result["issue_count"] == 3
             assert result["can_toggle"] is True
             assert result["folder"] == str(tmp_path)
+        with (
+            patch.object(m.manager, "connected", True),
+            patch.object(m._log_handler_info_cache, "get_last_message", return_value=maestral.main.PAUSED),
+        ):
+            assert m.get_status_summary()["status"] == maestral.main.SYNCING
         paused.return_value = True
         assert m.get_status_summary()["status"] == maestral.main.PAUSED
+
+
+def test_recent_changes_and_issues_are_bounded_and_keyring_free(m: Maestral, tmp_path: Path) -> None:
+    from maestral.models import ChangeType, ItemType, SyncDirection, SyncErrorEntry, SyncEvent, SyncStatus
+
+    m.set_conf("auth", "account_id", "configured")
+    m.sync.dropbox_path = str(tmp_path)
+    m.set_state("account", "usage", "50% of 2 GB used")
+    for i in range(7):
+        path = f"/change-{i}"
+        m.sync._history_table.save(
+            SyncEvent(
+                direction=SyncDirection.Down,
+                item_type=ItemType.File,
+                dbx_path=path,
+                dbx_path_lower=path,
+                local_path=str(tmp_path / path[1:]),
+                change_type=ChangeType.Added,
+                sync_time=1234.0,
+                status=SyncStatus.Done,
+                size=1,
+                completed=1,
+            )
+        )
+        m.sync._sync_errors_table.save(
+            SyncErrorEntry(
+                direction=SyncDirection.Up,
+                dbx_path=path,
+                dbx_path_lower=path,
+                local_path=str(tmp_path / path[1:]),
+                title="Could not upload",
+                message="Try again.",
+            )
+        )
+
+    with (
+        patch.object(type(m.client), "linked", new_callable=PropertyMock, side_effect=AssertionError("keyring")),
+        patch.object(m.sync._history_table, "select", side_effect=AssertionError("unbounded query")),
+    ):
+        assert "recent" not in m.get_status_summary()
+        state = m.get_status_summary(include_details=True)
+        assert state["usage"] == "50% of 2 GB used"
+        assert state["issue_count"] == 7 and not state["idle"]
+        assert len(state["issues"]) == 5
+        assert [e["path"] for e in state["recent"]] == [f"/change-{i}" for i in range(6, 1, -1)]
+        assert [e.dbx_path for e in m.sync.get_history(limit=2)] == ["/change-5", "/change-6"]
+        assert [e.dbx_path for e in m.sync.get_history("/change-0", limit=1)] == ["/change-0"]
+    assert len(m.sync.get_history()) == 7

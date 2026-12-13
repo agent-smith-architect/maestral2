@@ -30,20 +30,22 @@ if TYPE_CHECKING:
 def status(m: Maestral) -> None:
     email = m.get_state("account", "email")
     account_type = m.get_state("account", "type").capitalize()
-    usage = m.get_state("account", "usage")
-    status_info = m.status
+    summary = m.get_status_summary()
+    usage = summary.get("usage") or m.get_state("account", "usage")
+    status_info = summary["status"]
 
     account_str = f"{email} ({account_type})" if email else "--"
     usage_str = Text(usage or "--")
 
-    n_errors = len(m.sync_errors)
+    sync_errors = m.sync_errors
+    n_errors = len(sync_errors)
     color = "red" if n_errors > 0 else "green"
     n_errors_str = Text(str(n_errors), style=color)
 
     status_table = rich_table()
     status_table.add_row("Account", account_str)
     status_table.add_row("Usage", usage_str)
-    status_table.add_row("Status", status_info)
+    status_table.add_row("Status", Text(status_info))
     status_table.add_row("Sync errors", n_errors_str)
 
     console = Console()
@@ -54,13 +56,11 @@ def status(m: Maestral) -> None:
 
     check_for_fatal_errors(m)
 
-    sync_errors = m.sync_errors
-
-    if len(sync_errors) > 0:
+    if sync_errors:
         sync_errors_table = rich_table("Path", "Error")
 
         for error in sync_errors:
-            sync_errors_table.add_row(error.dbx_path, f"{error.title}. {error.message}")
+            sync_errors_table.add_row(Text(error.dbx_path), Text(f"{error.title}. {error.message}"))
 
         console.print(sync_errors_table)
         console.print("")
@@ -156,12 +156,16 @@ def activity(m: Maestral) -> None:
 
 
 @click.command(help="Show sync history.")
+@click.option(
+    "-n", "--limit", type=click.IntRange(min=1), default=100, show_default=True,
+    help="Show the last N changes, oldest first.",
+)
 @click.argument("dropbox_path", type=DropboxPath(), default="/")
 @inject_proxy(fallback=True, existing_config=True)
 @convert_api_errors
-def history(m: Maestral, dropbox_path: str) -> None:
+def history(m: Maestral, dropbox_path: str, limit: int) -> None:
     dbx_path = None if dropbox_path == "/" else dropbox_path
-    events = m.get_history(dbx_path)
+    events = m.get_history(dbx_path, limit=limit)
     table = rich_table("Path", "Change", "Location", "Time")
 
     for event in events:

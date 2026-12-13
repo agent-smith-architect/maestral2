@@ -1,3 +1,11 @@
+## v2.3.1
+
+* On macOS and Linux, `maestral history -n 10` fetches just the last ten
+  matching changes. The default is 100.
+* The macOS menu distinguishes idle and active syncing, shows storage usage,
+  and lets you see issue details and reveal recent changes in Finder.
+* Corrected the offline tests for long temporary paths and Unicode filenames on APFS.
+
 ## v2.3.0
 
 #### Data Safety & Sync Reliability:

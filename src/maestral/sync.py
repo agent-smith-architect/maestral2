@@ -2296,10 +2296,10 @@ class SyncEngine:
         full indexing should take place."""
         return self._state.get("sync", "last_reindex")
 
-    def get_history(self, dbx_path: str | None = None) -> list[SyncEvent]:
-        """A list of the last SyncEvents in our history. History will be kept for the
-        interval specified by the config value ``keep_history`` (defaults to two weeks)
-        but at most 1,000 events will be kept."""
+    def get_history(
+        self, dbx_path: str | None = None, limit: int | None = None
+    ) -> list[SyncEvent]:
+        """Return the latest matching changes in chronological order."""
         with self._database_access():
             query: Query
             if dbx_path is None:
@@ -2307,9 +2307,20 @@ class SyncEngine:
             else:
                 query = MatchQuery(SyncEvent.dbx_path, dbx_path)
 
-            order_expr = "IFNULL(change_time, sync_time)"
-            sync_events = self._history_table.select(query.order_by(order_expr))
-            return sync_events
+            order = "IFNULL(change_time, sync_time)"
+            if limit and limit > 0:
+                # Apply the limit before constructing models. Break timestamp ties
+                # by insertion order so repeated queries return the same rows.
+                clause, args = query.clause()
+                events = self._history_table.select_sql(
+                    f"WHERE {clause} ORDER BY {order} DESC, id DESC LIMIT ?",
+                    *args, limit,
+                )
+                events.reverse()
+                return events
+
+            events = self._history_table.select(query.order_by(f"{order}, id"))
+            return events[-limit:] if limit else events
 
     def reset_sync_state(self) -> None:
         """Resets all saved sync state. Settings are not affected."""
@@ -2333,8 +2344,14 @@ class SyncEngine:
     @property
     def sync_errors(self) -> list[SyncErrorEntry]:
         """Returns a list of all sync errors."""
+        return self.get_sync_errors()
+
+    def get_sync_errors(self, limit: int | None = None) -> list[SyncErrorEntry]:
+        """Load only the requested number of errors for compact frontends."""
         with self._database_access():
-            return self._sync_errors_table.select(AllQuery())
+            return self._sync_errors_table.select_sql(
+                "ORDER BY rowid LIMIT ?", -1 if limit is None else limit
+            )
 
     @property
     def upload_errors(self) -> list[SyncErrorEntry]:

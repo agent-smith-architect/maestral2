@@ -1,6 +1,9 @@
 import logging
 import os
 import os.path as osp
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 from keyrings.alt.file import PlaintextKeyring
@@ -18,13 +21,21 @@ from maestral.utils.path import delete
 
 
 @pytest.fixture(autouse=True)
-def isolated_env(tmp_path_factory, monkeypatch):
+def isolated_env(tmp_path_factory, monkeypatch, request):
     """
     Isolate all Maestral config, data, cache, runtime, home, and keyring storage
     from the user's real environment for every offline test without polluting the
     test function's own ``tmp_path``.
     """
     base = tmp_path_factory.mktemp("maestral-env")
+    # Darwin sockets are limited to 103 path bytes. Keep the isolated home
+    # on pytest's volume even when macOS supplies a long TMPDIR.
+    if sys.platform == "darwin":
+        short = tempfile.TemporaryDirectory(dir="/private/tmp")
+        request.addfinalizer(short.cleanup)
+        alias = Path(short.name) / "env"
+        alias.symlink_to(base, target_is_directory=True)
+        base = alias
     home_dir = base / "home"
     config_dir = base / "config"
     data_dir = base / "data"

@@ -44,6 +44,7 @@ from .constants import (
     IS_LINUX,
     IS_MACOS,
     PAUSED,
+    SYNCING,
     FileStatus,
 )
 from .core import (
@@ -683,8 +684,12 @@ class Maestral:
         else:
             return self._log_handler_info_cache.get_last_message()
 
-    def get_status_summary(self) -> dict[str, str | int | bool]:
-        """Read the daemon's cached state for a frontend without unlocking the keyring."""
+    def get_status_summary(self, *, include_details: bool = False) -> dict[str, Any]:
+        """Read local state without unlocking the keyring or contacting Dropbox.
+
+        Include up to five recent changes and issues on demand. Background polling
+        only needs the status and count.
+        """
         configured = bool(self._conf.get("auth", "account_id"))
         connected = configured and self.manager.connected
         paused = self.paused
@@ -698,15 +703,42 @@ class Maestral:
             status = CONNECTING
         else:
             status = self._log_handler_info_cache.get_last_message() or IDLE
+            if status == PAUSED:
+                # A resume can precede the first log entry from the new worker.
+                status = SYNCING
 
-        return {
+        issue_count = self.sync.sync_error_count() + len(fatal)
+        if issue_count and status == IDLE:
+            status = "Sync needs attention"
+        summary: dict[str, Any] = {
             "status": status,
+            "idle": status == IDLE and not issue_count,
+            "usage": self._state.get("account", "usage"),
             "paused": paused,
             "connected": connected,
             "folder": folder,
-            "issue_count": self.sync.sync_error_count() + len(fatal),
+            "issue_count": issue_count,
             "can_toggle": configured and bool(folder) and not fatal,
         }
+        if include_details and configured:
+            summary["recent"] = [
+                {
+                    "path": event.dbx_path,
+                    "change": event.change_type.value,
+                    "direction": event.direction.value,
+                    "time": event.change_time_or_sync_time,
+                }
+                for event in reversed(self.sync.get_history(limit=5))
+            ]
+        if include_details and issue_count:
+            issues = [{"title": e.title, "message": e.message} for e in fatal[:5]]
+            if len(issues) < min(issue_count, 5):
+                issues.extend(
+                    {"path": e.dbx_path, "title": e.title or "Sync error", "message": e.message or ""}
+                    for e in self.sync.get_sync_errors(limit=5 - len(issues))
+                )
+            summary["issues"] = issues
+        return summary
 
     @property
     def sync_errors(self) -> list[SyncErrorEntry]:
@@ -839,8 +871,8 @@ class Maestral:
         self, dbx_path: str | None = None, limit: int | None = 100
     ) -> list[SyncEvent]:
         """
-        Returns the historic upload / download activity. Up to 1,000 sync events are
-        kept in the database. Any events which occurred before the interval specified by
+        Returns the historic upload / download activity.
+        Any events which occurred before the interval specified by
         the ``keep_history`` config value are discarded.
 
         :param dbx_path: If given, show sync history for the specified Dropbox path only.
@@ -851,8 +883,7 @@ class Maestral:
         :raises NotLinkedError: if no Dropbox account is linked.
         """
         self._check_linked()
-        events = self.sync.get_history(dbx_path=dbx_path)
-        return events[-limit:] if limit else events
+        return self.sync.get_history(dbx_path=dbx_path, limit=limit)
 
     def get_account_info(self) -> FullAccount:
         """

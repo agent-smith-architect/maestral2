@@ -51,11 +51,14 @@ def main(action: str) -> None:
             elif action == "resume":
                 if not daemon.fatal_errors:
                     daemon.start_sync()
-            elif action != "status":
+            elif action not in ("status", "details"):
                 raise ValueError(f"Unknown action: {action}")
 
             try:
-                state = daemon.get_status_summary()
+                if action == "details":
+                    state = daemon.get_status_summary(include_details=True)
+                else:
+                    state = daemon.get_status_summary()
             except AttributeError as exc:
                 raise RuntimeError("Update and restart the sync service to connect this menu.") from exc
             folder = state["folder"]
@@ -63,6 +66,10 @@ def main(action: str) -> None:
             result.update(
                 folder=folder if has_folder else "",
                 status=state["status"],
+                idle=state.get("idle"),
+                usage=state.get("usage"),
+                recent=state.get("recent"),
+                issues=state.get("issues"),
                 paused=state["paused"],
                 connected=state["connected"],
                 issueCount=state["issue_count"],
@@ -84,7 +91,9 @@ def main(action: str) -> None:
             pass
     except Exception as exc:
         result["status"] = str(exc) or type(exc).__name__
-    print(json.dumps(result))
+    # Unix filenames in an issue can contain undecodable bytes. Replace unpaired
+    # surrogates for display so one filename cannot break the whole menu.
+    print(json.dumps(result, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8"))
 
 
 if __name__ == "__main__":
