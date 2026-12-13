@@ -27,15 +27,62 @@ struct SyncState: Decodable {
     var issueCount: Int?
     var canToggle: Bool?
     var canStart: Bool?
+    var errorDetail: String?
 
     var symbol: String {
-        if (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
+        if errorDetail != nil || (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
         if starting == true { return "clock" }
         if paused == true { return "pause.circle" }
         if connected == false || paused == nil { return "icloud.slash" }
         if idle == true { return "checkmark.circle" }
         return "arrow.triangle.2.circlepath"
     }
+}
+
+private let reinstall = """
+From the Maestral2 checkout, use the Python environment where you installed Maestral2 and run
+
+python macos/menubar/install.py --login
+"""
+
+private func readBridge(_ action: String, bundle: Bundle = .main) -> SyncState {
+    guard let python = bundle.object(forInfoDictionaryKey: "MaestralPython") as? String,
+          let bridge = bundle.url(forResource: "bridge", withExtension: "py") else {
+        return SyncState(status: "Menu installation incomplete", errorDetail: reinstall)
+    }
+    guard FileManager.default.isExecutableFile(atPath: python) else {
+        return SyncState(status: "Python environment unavailable", errorDetail: python + "\n\n" + reinstall)
+    }
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: python)
+    process.arguments = ["-I", bridge.path, action]
+    // Drain both streams together so a verbose failing helper cannot block on stderr.
+    process.standardOutput = output
+    process.standardError = output
+    do {
+        try process.run()
+    } catch {
+        return SyncState(status: "Couldn’t launch menu helper", errorDetail: error.localizedDescription + "\n\n" + reinstall)
+    }
+    let timeout = DispatchWorkItem {
+        if process.isRunning { process.terminate() }
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45, execute: timeout)
+    defer { timeout.cancel() }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    if process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGTERM {
+        return SyncState(status: "Sync service didn’t respond", errorDetail: "Check the sync log, then reopen the menu to refresh.")
+    }
+    // The bridge emits one JSON line. Ignore incidental Python warnings.
+    let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+    if process.terminationStatus == 0, let line = lines.last(where: { $0.hasPrefix("{") }),
+       let value = try? JSONDecoder().decode(SyncState.self, from: Data(line.utf8)) {
+        return value
+    }
+    let reason = lines.last.map { String($0.suffix(400)) } ?? "No response from the menu helper."
+    return SyncState(status: "Couldn’t read sync status", errorDetail: reason + "\n\n" + reinstall)
 }
 
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -47,7 +94,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let toggle = NSMenuItem()
     private let folder = NSMenuItem()
     private let log = NSMenuItem()
-    private var state = SyncState(status: "Checking sync status…")
+    private var state = SyncState(status: "Checking sync status…", starting: true)
+    private var transition: String?
     private var busy = false
     private var pendingAction: String?
     private var timer: Timer?
@@ -68,10 +116,15 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         render()
         request("status")
-        let refreshTimer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+    }
+
+    private func scheduleRefresh(soon: Bool = false) {
+        timer?.invalidate()
+        let checking = soon || state.starting == true
+        let refreshTimer = Timer(timeInterval: checking ? 3 : 30, repeats: false) { [weak self] _ in
             self?.request("status")
         }
-        refreshTimer.tolerance = 5
+        refreshTimer.tolerance = checking ? 0.5 : 5
         RunLoop.main.add(refreshTimer, forMode: .common)
         timer = refreshTimer
     }
@@ -126,13 +179,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showIssues() {
-        guard let details = state.issues, !details.isEmpty else { return }
         let alert = NSAlert()
-        let count = state.issueCount ?? 0
-        alert.messageText = count > details.count ? "Showing \(details.count) of \(count) sync issues" : issues.title
-        alert.informativeText = details.map { issue in
-            [issue.path, issue.title, issue.message].compactMap { $0 }.joined(separator: "\n")
-        }.joined(separator: "\n\n")
+        if let error = state.errorDetail {
+            alert.messageText = state.status
+            alert.informativeText = error
+        } else {
+            guard let details = state.issues, !details.isEmpty else { return }
+            let count = state.issueCount ?? 0
+            alert.messageText = count > details.count ? "Showing \(details.count) of \(count) sync issues" : issues.title
+            alert.informativeText = details.map { issue in
+                [issue.path, issue.title, issue.message].compactMap { $0 }.joined(separator: "\n")
+            }.joined(separator: "\n\n")
+        }
         alert.addButton(withTitle: "OK")
         if log.isEnabled { alert.addButton(withTitle: "Open Sync Log") }
         NSApp.activate(ignoringOtherApps: true)
@@ -140,11 +198,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func render() {
-        status.title = String(state.status.prefix(84))
+        let message = transition ?? state.status
+        let symbol = transition == nil ? state.symbol : "clock"
+        let hasError = state.errorDetail != nil
+        status.title = String(message.prefix(84))
         let title = NSTextField(labelWithString: status.title)
         title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         title.lineBreakMode = .byTruncatingTail
-        title.toolTip = state.status
+        title.toolTip = message
         let usage = NSTextField(labelWithString: state.usage ?? "")
         usage.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         usage.textColor = .secondaryLabelColor
@@ -154,8 +215,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         labels.alignment = .leading
         labels.spacing = 2
         let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: state.symbol, accessibilityDescription: nil)
-        icon.contentTintColor = (state.issueCount ?? 0) > 0 ? .systemOrange : .controlAccentColor
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = hasError || (state.issueCount ?? 0) > 0 ? .systemOrange : .controlAccentColor
         let header = NSStackView(views: [icon, labels])
         header.edgeInsets = NSEdgeInsets(top: 7, left: 16, bottom: 5, right: 16)
         header.setFrameSize(NSSize(width: min(340, header.fittingSize.width), height: header.fittingSize.height))
@@ -163,10 +224,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let changes = state.recent { renderRecent(changes) }
         recent.isHidden = state.folder?.isEmpty != false || recent.submenu == nil
         let count = state.issueCount ?? 0
-        issues.title = "\(count) sync issue" + (count == 1 ? "" : "s")
-        issues.isHidden = count == 0
-        issues.isEnabled = state.issues?.isEmpty == false
-        toggle.isHidden = state.starting == true
+        issues.title = hasError ? "Show Details…" : "\(count) sync issue" + (count == 1 ? "" : "s")
+        issues.isHidden = !hasError && count == 0
+        issues.isEnabled = hasError || state.issues?.isEmpty == false
+        toggle.isHidden = state.starting == true || (state.canStart != true && state.canToggle != true)
         if state.canStart == true {
             toggle.title = "Start Sync Service"
         } else {
@@ -174,11 +235,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let toggleSymbol = state.canStart == true || state.paused == true ? "play.circle" : "pause.circle"
         toggle.image = NSImage(systemSymbolName: toggleSymbol, accessibilityDescription: nil)
-        toggle.isEnabled = !busy && (state.canToggle == true || state.canStart == true)
+        toggle.isEnabled = transition == nil && (state.canToggle == true || state.canStart == true)
         folder.isEnabled = !(state.folder ?? "").isEmpty
         log.isEnabled = !(state.log ?? "").isEmpty
-        let description = "Maestral2 — " + state.status
-        let image = NSImage(systemSymbolName: state.symbol, accessibilityDescription: description)
+        let description = "Maestral2 — " + message
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
         item.button?.image = image
         item.button?.toolTip = description
@@ -186,65 +247,53 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func request(_ action: String) {
-        if busy {
-            if action == "details" {
-                if pendingAction == nil { pendingAction = action }
-            } else if action != "status" {
-                pendingAction = action
-                toggle.isEnabled = false
-            }
-            return
-        }
-        guard let python = Bundle.main.object(forInfoDictionaryKey: "MaestralPython") as? String,
-              let bridge = Bundle.main.url(forResource: "bridge", withExtension: "py") else {
-            state = SyncState(status: "Menu installation incomplete")
+        let progress = ["start": "Starting sync service…", "pause": "Pausing sync…", "resume": "Resuming sync…"]
+        if let message = progress[action] {
+            transition = message
             render()
+        }
+        if busy {
+            if (action == "details" && pendingAction == nil) || progress[action] != nil {
+                pendingAction = action
+            }
             return
         }
         busy = true
-        if action != "status" && action != "details" { render() }
         DispatchQueue.global(qos: .utility).async {
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: python)
-            process.arguments = ["-I", bridge.path, action]
-            process.standardOutput = output
-            process.standardError = FileHandle.standardError
-            let next: SyncState
-            do {
-                try process.run()
-                // Bound the entire request, including Python startup and local IPC.
-                let timeout = DispatchWorkItem {
-                    if process.isRunning { process.terminate() }
-                }
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45, execute: timeout)
-                defer { timeout.cancel() }
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                guard process.terminationStatus == 0 else {
-                    throw NSError(domain: "MaestralMenu", code: Int(process.terminationStatus))
-                }
-                next = try JSONDecoder().decode(SyncState.self, from: data)
-            } catch {
-                next = SyncState(status: "Couldn’t read sync status")
-            }
+            let next = readBridge(action)
             DispatchQueue.main.async {
                 self.busy = false
-                let previous = self.state
-                self.state = next
-                if next.folder == previous.folder && next.recent == nil && next.paused != nil {
-                    if next.issueCount == previous.issueCount { self.state.issues = previous.issues }
-                } else if next.recent == nil {
-                    self.recent.submenu = nil
-                    self.recent.isEnabled = false
-                }
-                self.render()
+                if progress[action] != nil { self.transition = nil }
+                self.apply(next)
                 if let pending = self.pendingAction {
                     self.pendingAction = nil
                     self.request(pending)
+                } else {
+                    self.scheduleRefresh(soon: progress[action] != nil)
                 }
             }
         }
+    }
+
+    private func apply(_ next: SyncState) {
+        let previous = state
+        state = next
+        if next.errorDetail != nil {
+            // A failed helper cannot tell us that local paths have changed.
+            state.folder = previous.folder
+            state.log = next.log ?? previous.log
+            if state.log == nil {
+                let path = NSHomeDirectory() + "/Library/Logs/maestral/maestral.log"
+                if FileManager.default.fileExists(atPath: path) { state.log = path }
+            }
+        }
+        if next.folder == previous.folder && next.recent == nil && next.paused != nil {
+            if next.issueCount == previous.issueCount { state.issues = previous.issues }
+        } else if next.recent == nil {
+            recent.submenu = nil
+            recent.isEnabled = false
+        }
+        render()
     }
 
     @objc private func toggleSync() {

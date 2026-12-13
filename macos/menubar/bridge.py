@@ -80,8 +80,9 @@ def main(action: str) -> None:
                 canToggle=state["can_toggle"] and (not state["paused"] or has_folder),
             )
     except CommunicationError:
-        if is_running(profile):
-            result["status"] = "Waiting for sync service"
+        waiting = is_running(profile)
+        if waiting:
+            result.update(status="Waiting for sync service", starting=True)
         elif has_login_agent:
             result["canStart"] = True
         # The live daemon owns its config. Read the saved path without instantiating
@@ -89,12 +90,19 @@ def main(action: str) -> None:
         config = configparser.ConfigParser(interpolation=None)
         try:
             config.read(get_conf_path("maestral", f"{profile}.ini", create=False))
+            if not waiting and config.get("auth", "account_id", fallback=None) == "":
+                result.update(status="Run maestral auth link in Terminal", canStart=False)
             path = config.get("sync", "path", fallback="")
             result["folder"] = path if os.path.isdir(path) else ""
         except OSError, configparser.Error:
             pass
     except Exception as exc:
-        result["status"] = str(exc) or type(exc).__name__
+        result["status"] = {
+            "start": "Couldn’t start the sync service",
+            "pause": "Couldn’t pause sync",
+            "resume": "Couldn’t resume sync",
+        }.get(action, "Couldn’t read sync status")
+        result["errorDetail"] = str(exc) or type(exc).__name__
     # Unix filenames in an issue can contain undecodable bytes. Replace unpaired
     # surrogates for display so one filename cannot break the whole menu.
     print(json.dumps(result, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8"))

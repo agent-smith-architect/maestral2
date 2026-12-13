@@ -107,6 +107,7 @@ def main() -> None:
             plistlib.dump(
                 {
                     "Label": bundle,
+                    "AssociatedBundleIdentifiers": [bundle],
                     "RunAtLoad": True,
                     "ProgramArguments": ["/usr/bin/open", "-gj", str(app)],
                 },
