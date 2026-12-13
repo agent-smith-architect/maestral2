@@ -41,6 +41,19 @@ from maestral.utils.integration import check_connection
 from maestral.utils.path import content_hash, delete, is_supported_item_mode, walk
 
 
+def test_dropbox_wait_visible_without_changing_retry(m: Maestral) -> None:
+    from dropbox.exceptions import RateLimitError
+
+    _, sdk = m.client._build_sdk(access_token="test-token")
+    response = Mock(status_code=429, headers={"retry-after": "300"})
+    with pytest.raises(RateLimitError) as exc:
+        sdk.raise_dropbox_error_for_resp(response)
+
+    assert exc.value.backoff == 300
+    assert m._log_handler_info_cache.get_last_message() == "Dropbox requested a 300-second wait"
+    assert not m.fatal_errors
+
+
 def test_dropbox_sdk_upload_extra_headers() -> None:
     sdk = _DropboxSDK("test-token")
     fake_resp = Mock()

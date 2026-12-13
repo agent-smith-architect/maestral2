@@ -6,6 +6,7 @@ and handles exceptions, chunked uploads or downloads, etc.
 from __future__ import annotations
 
 import functools
+import logging
 
 # system imports
 import os
@@ -121,6 +122,18 @@ class _ReplayableUploadBody:
 
 
 class _DropboxSDK(Dropbox):
+    def raise_dropbox_error_for_resp(self, res: requests.Response) -> None:
+        try:
+            super().raise_dropbox_error_for_resp(res)
+        except exceptions.RateLimitError as exc:
+            # Routine SDK info messages are demoted to debug. Surface server-requested
+            # waits but leave retry handling and timing entirely to the SDK.
+            if exc.backoff:
+                self._logger.log(
+                    logging.INFO, "Dropbox requested a %s-second wait", exc.backoff
+                )
+            raise
+
     def request_json_string(
         self,
         host: str,
