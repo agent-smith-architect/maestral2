@@ -1,3 +1,9 @@
+## v2.3.6
+
+* After a disconnect or cancellation, interrupted uploads and downloads
+  no longer linger in the activity list or file and folder status. Other
+  active transfers and real sync errors stay visible.
+
 ## v2.3.5
 
 * If Maestral cannot read the Dropbox folder during startup, it reports the

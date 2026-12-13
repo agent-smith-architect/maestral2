@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.abspath("../src"))
 # -- Project information ---------------------------------------------------------------
 
 author = "Sam Schott"
-version = "2.3.5"
+version = "2.3.6"
 release = version
 project = "Maestral2"
 title = "Maestral2 API Documentation"
