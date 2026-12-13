@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import gc
+import inspect
 import json
 
 # system imports
@@ -346,17 +347,34 @@ class SyncManager:
     def _create_observer(self) -> ObserverType:
         local_observer_thread = Observer(timeout=40)
         local_observer_thread.name = "maestral-fsobserver"
-        local_observer_thread.schedule(
-            self.sync.fs_events, self.sync.dropbox_path, recursive=True
-        )
-
-        for emitter in local_observer_thread.emitters:
-            # there should be only a single emitter thread
-            emitter.name = "maestral-fsemitter"
 
         try:
+            schedule_kwargs: dict[str, Any] = {"recursive": True}
+            try:
+                if "event_filter" in inspect.signature(
+                    local_observer_thread.schedule
+                ).parameters:
+                    schedule_kwargs["event_filter"] = (
+                        self.sync.fs_events.observer_event_filter()
+                    )
+            except (TypeError, ValueError):
+                pass
+            local_observer_thread.schedule(
+                self.sync.fs_events, self.sync.dropbox_path, **schedule_kwargs
+            )
+
+            for emitter in local_observer_thread.emitters:
+                # there should be only a single emitter thread
+                emitter.name = "maestral-fsemitter"
+
             local_observer_thread.start()
         except OSError as exc:
+            try:
+                local_observer_thread.stop()
+                if local_observer_thread.is_alive():
+                    local_observer_thread.join(timeout=2.0)
+            except Exception:
+                pass
             if exc.errno in (errno.ENOSPC, errno.EMFILE):
                 try:
                     max_user_watches, max_user_instances, _ = get_inotify_limits()
