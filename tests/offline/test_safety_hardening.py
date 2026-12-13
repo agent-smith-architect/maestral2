@@ -1740,7 +1740,7 @@ def test_apply_case_change_propagates_rename_failure(sync: SyncEngine) -> None:
     assert entry.dbx_path_cased == "/OldCase.txt"
 
 
-def test_pyro5_shared_link_rpc_arguments_round_trip(tmp_path: Path) -> None:
+def test_pyro5_shared_link_rpc_arguments_round_trip() -> None:
     from Pyro5.api import Daemon, Proxy
 
     captured: dict[str, Any] = {}
@@ -1777,8 +1777,9 @@ def test_pyro5_shared_link_rpc_arguments_round_trip(tmp_path: Path) -> None:
             )
 
     facade = _create_rpc_facade(_FakeMaestral())  # type: ignore[arg-type]
-    sock = str(tmp_path / "rpc.sock")
-    with Daemon(unixsocket=sock) as d:
+    # The offline fixture gives each test a private working directory.
+    # A relative address fits even under a long runner temporary path.
+    with Daemon(unixsocket="rpc.sock") as d:
         uri = d.register(facade, "maestral.test")
         t = threading.Thread(target=d.requestLoop, daemon=True)
         t.start()

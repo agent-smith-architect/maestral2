@@ -133,9 +133,9 @@ def test_upload_session_append_error_variants(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX sockets/FIFOs only")
-def test_special_files_skipped_in_scan_hash_and_events(
-    sync: SyncEngine, tmp_path: Path
-) -> None:
+def test_special_files_skipped_in_scan_hash_and_events(sync: SyncEngine) -> None:
+    from contextlib import chdir
+
     dbx_dir = Path(sync.dropbox_path)
     regular = dbx_dir / "regular.txt"
     regular.write_text("hello", encoding="utf-8")
@@ -143,29 +143,24 @@ def test_special_files_skipped_in_scan_hash_and_events(
     fifo_path = dbx_dir / "pipe.fifo"
     os.mkfifo(fifo_path)
 
-    sock_path = tmp_path / "test.ipc"
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        # Place socket inside Dropbox root using a short relative path if needed.
-        dbx_sock_path = dbx_dir / "zmq.ipc"
-        try:
-            sock.bind(str(dbx_sock_path))
-            active_sock_path = dbx_sock_path
-        except OSError:
-            sock.bind(str(sock_path))
-            active_sock_path = sock_path
+    sock_path = dbx_dir / "zmq.ipc"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        # Keep the socket in the scanned folder even if its absolute path is
+        # longer than the platform's Unix socket address limit.
+        with chdir(dbx_dir):
+            sock.bind(sock_path.name)
 
         # Mode helper rejects sockets and FIFOs, accepts regular files and dirs.
         assert is_supported_item_mode(os.lstat(regular).st_mode)
         assert is_supported_item_mode(os.lstat(dbx_dir).st_mode)
         assert not is_supported_item_mode(os.lstat(fifo_path).st_mode)
-        assert not is_supported_item_mode(os.lstat(active_sock_path).st_mode)
+        assert not is_supported_item_mode(os.lstat(sock_path).st_mode)
 
         # content_hash and get_local_hash must return None without error or blocking.
         assert content_hash(str(fifo_path)) == (None, None)
-        assert content_hash(str(active_sock_path)) == (None, None)
+        assert content_hash(str(sock_path)) == (None, None)
         assert sync.get_local_hash(str(fifo_path)) is None
-        assert sync.get_local_hash(str(active_sock_path)) is None
+        assert sync.get_local_hash(str(sock_path)) is None
 
         # _scandir_with_ignore yields regular file, skips FIFO and socket.
         scanned_names = {entry.name for entry in sync._scandir_with_ignore(dbx_dir)}
@@ -180,10 +175,8 @@ def test_special_files_skipped_in_scan_hash_and_events(
         isolated_events = FSEventHandler()
         isolated_events.enable()
         isolated_events.on_any_event(FileCreatedEvent(str(fifo_path)))
-        isolated_events.on_any_event(FileCreatedEvent(str(active_sock_path)))
+        isolated_events.on_any_event(FileCreatedEvent(str(sock_path)))
         assert isolated_events.local_file_event_queue.empty()
-    finally:
-        sock.close()
 
 
 def test_walk_continues_past_vanished_entry(tmp_path: Path) -> None:
