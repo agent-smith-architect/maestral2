@@ -1,25 +1,23 @@
-## Unreleased
+## v2.3.4
 
-* Prevent `maestral start -f` from crash-looping under launchd or systemd when
-  sync is paused during startup, preflight waits on transient network/Dropbox
-  errors, or the profile is unlinked/incomplete.
-* Respect early `maestral pause` during foreground startup and report
-  `Pausing...` instead of `Syncing...` while an active sync cycle finishes
-  aborting.
-* Disable autostart on `maestral auth unlink`, require a linked and configured
-  profile for `maestral autostart -Y`, and report an actionable unlinked status
-  instead of `Connecting...`.
-* Log `Up to date` after post-download space usage checks so rate-limit wait
-  messages do not stick as the idle status, clamp parallel worker counts to at
-  least 1, and point inotify-limit errors to the live Maestral2 docs.
-* Improve CLI usability: avoid truncating piped paths in `history`, `ls -l`,
-  and `config-files`; preserve active-first ordering and summary IPC in
-  `activity`; add `status --json` and non-zero exit on fatal errors; make
-  `history PATH` case-insensitive and subtree-aware; and add `log show -f`.
-* Improve the native macOS menu bar: show transient action feedback and faster
-  startup polling, fix the initial offline-icon flash, preserve known folder
-  and log links with actionable error details on helper failures, identify the
-  app in Login Items, and avoid offering Start on unlinked profiles.
+* Foreground startup respects pause and stop requests. A clean stop, an
+  incomplete profile or a slow network check no longer triggers repeated
+  restarts under launchd or systemd. A failed background start cleans up
+  the daemon it launched.
+* Unlinking disables autostart. Enabling it requires a linked account and a
+  configured Dropbox folder.
+* The Mac menu shows startup and pause progress, explains how to finish setup
+  and reports failed actions immediately. Folder and log shortcuts remain
+  available if the menu helper fails. Login Items identifies the app.
+* `maestral status --json` reports sync state for scripts. A fatal error or
+  an unavailable daemon returns exit code 1. `maestral log show -f` follows
+  the live log across rotations.
+* History filters match files and subfolders regardless of case. Piping
+  `history`, `ls -l` or `config-files` preserves long paths. `activity` keeps
+  active transfers above queued items as the display refreshes.
+* Sync reports when a pause is in progress and clears stale retry messages
+  after checking space usage. Worker counts have a minimum of one. Linux
+  file watcher errors link to the updated inotify documentation.
 
 ## v2.3.3
 
