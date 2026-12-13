@@ -10,7 +10,7 @@ This installs `~/Applications/Maestral2.app` and opens it at login. The menu dis
 
 A checkmark means the folder is up to date. Choose **Recent Changes** to see the last five changes and select an available item to reveal it in Finder. If a sync issue appears, click the issue count for details. Run `maestral status` for the full list.
 
-Set up the default `maestral` profile and enable daemon autostart with `maestral autostart -Y`. Select **Start Sync Service** to load a newly enabled login job immediately. The menu connects to the daemon over its local socket. When you move the Python environment or upgrade the companion, rerun the installer with the desired interpreter.
+Run `maestral start` in Terminal to link Dropbox and choose a folder for the default profile. Enable daemon autostart with `maestral autostart -Y`. If the service is stopped, select **Start Sync Service** to load the login job immediately. The menu connects to the daemon over its local socket. When you move the Python environment or upgrade the companion, rerun the installer with the desired interpreter.
 
 The clock icon appears while the menu checks status or starts syncing. The menu
 refreshes every few seconds during startup. Opening it requests a fresh status.

@@ -39,6 +39,36 @@ def test_menu_offline_unlinked_profile(tmp_path: Path, capsys: pytest.CaptureFix
     launch.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("settings", "message", "can_start"),
+    [
+        (None, "maestral auth link", False),
+        ("[auth]\naccount_id = linked\n[sync]\npath = \n", "maestral start", False),
+        ("[auth]\naccount_id = linked\n[sync]\npath = /unmounted\n", "offline", True),
+        ("invalid config", "Couldn’t read", False),
+    ],
+)
+def test_offline_menu_requires_complete_setup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], settings: str | None, message: str, can_start: bool
+) -> None:
+    login = tmp_path / "login.plist"
+    login.touch()
+    config = tmp_path / "profile.ini"
+    if settings is not None:
+        config.write_text(settings)
+    with (
+        patch.object(bridge, "get_conf_path", return_value=str(config)),
+        patch.object(bridge, "get_autostart_path", return_value=str(login)),
+        patch.object(bridge, "MaestralProxy", side_effect=bridge.CommunicationError),
+        patch.object(bridge, "is_running", return_value=False),
+    ):
+        bridge.main("status")
+    state = json.loads(capsys.readouterr().out)
+    assert message in state["status"]
+    assert state["canStart"] is can_start
+    assert config.exists() is (settings is not None)
+
+
 def test_menu_reports_pending_pause_and_unlink(capsys: pytest.CaptureFixture[str]) -> None:
     summary = {
         "status": "Pausing...", "starting": False, "configured": True,

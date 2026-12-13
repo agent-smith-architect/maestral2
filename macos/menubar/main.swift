@@ -268,6 +268,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.busy = false
                 if progress[action] != nil { self.transition = nil }
                 self.apply(next)
+                // The menu closes on click. A refresh could hide the failure before
+                // the user reopens it. Keep background polls silent.
+                if progress[action] != nil && next.errorDetail != nil { self.showIssues() }
                 if let pending = self.pendingAction {
                     self.pendingAction = nil
                     self.request(pending)

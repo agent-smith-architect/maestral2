@@ -14,6 +14,7 @@ from maestral.utils.appdirs import get_autostart_path, get_conf_path, get_log_pa
 
 
 LINK_INSTRUCTIONS = "Run maestral auth link in Terminal"
+SETUP_INSTRUCTIONS = "Run maestral start in Terminal to finish setup"
 
 
 def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:
@@ -89,19 +90,31 @@ def main(action: str) -> None:
         waiting = is_running(profile)
         if waiting:
             result.update(status="Waiting for sync service", starting=True)
-        elif has_login_agent:
-            result["canStart"] = True
+        result["canStart"] = False
         # The live daemon owns its config. Read the saved path without instantiating
         # UserConfig, whose initializer can write changes back to disk.
         config = configparser.ConfigParser(interpolation=None)
         try:
-            config.read(get_conf_path("maestral", f"{profile}.ini", create=False))
-            if not waiting and config.get("auth", "account_id", fallback=None) == "":
-                result.update(status=LINK_INSTRUCTIONS, canStart=False)
+            with open(get_conf_path("maestral", f"{profile}.ini", create=False), encoding="utf-8") as f:
+                config.read_file(f)
             path = config.get("sync", "path", fallback="")
             result["folder"] = path if os.path.isdir(path) else ""
-        except OSError, configparser.Error:
-            pass
+            if not waiting:
+                if not config.get("auth", "account_id", fallback=""):
+                    result["status"] = LINK_INSTRUCTIONS
+                elif not path:
+                    result["status"] = SETUP_INSTRUCTIONS
+                else:
+                    result["canStart"] = has_login_agent
+        except FileNotFoundError:
+            if not waiting:
+                result["status"] = LINK_INSTRUCTIONS
+        except OSError, UnicodeError, configparser.Error:
+            if not waiting:
+                result.update(
+                    status="Couldn’t read sync settings",
+                    errorDetail="Check the default Maestral profile with maestral config-files.",
+                )
     except Exception as exc:
         result["status"] = {
             "start": "Couldn’t start the sync service",
