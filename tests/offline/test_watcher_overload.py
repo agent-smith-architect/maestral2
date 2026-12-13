@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import logging
 import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 import watchdog.events as watchdog_events
@@ -63,141 +64,50 @@ def test_observer_event_filter_excludes_read_and_noise_events() -> None:
             assert noisy_cls not in event_filter
 
 
-def test_create_observer_uses_event_filter_when_supported_and_falls_back_on_legacy_watchdog(
-    m: Maestral, tmp_path: Path
-) -> None:
+@pytest.mark.parametrize("supports_filter", [True, False])
+def test_observer_schedule(m: Maestral, tmp_path: Path, supports_filter: bool) -> None:
+    """Only request kernel-side filtering on watchdog versions that support it."""
+
+    def modern(handler, path, *, recursive=False, event_filter=None): ...
+    def legacy(handler, path, recursive=False): ...
+
     m.sync.dropbox_path = str(tmp_path)
-
-    modern_calls: list[dict[str, Any]] = []
-
-    class ModernMacLikeObserver:
-        def __init__(self, timeout: float = 40) -> None:
-            self.timeout = timeout
-            self.name = ""
-            self.emitters: list[Any] = []
-            self.started = False
-
-        def schedule(
-            self,
-            event_handler: Any,
-            path: str | Path,
-            *,
-            recursive: bool = False,
-            follow_symlink: bool = False,
-            event_filter: list[type[FileSystemEvent]] | None = None,
-        ) -> None:
-            modern_calls.append(
-                {
-                    "handler": event_handler,
-                    "path": path,
-                    "recursive": recursive,
-                    "event_filter": event_filter,
-                }
-            )
-
-        def start(self) -> None:
-            self.started = True
-
-    with patch("maestral.manager.Observer", ModernMacLikeObserver):
-        obs = m.manager._create_observer()
-
-    assert isinstance(obs, ModernMacLikeObserver) and obs.started is True
-    assert len(modern_calls) == 1
-    assert modern_calls[0]["recursive"] is True
-    assert modern_calls[0]["event_filter"] == m.sync.fs_events.observer_event_filter()
-
-    legacy_calls: list[dict[str, Any]] = []
-
-    class LegacyWatchdogObserver:
-        def __init__(self, timeout: float = 40) -> None:
-            self.timeout = timeout
-            self.name = ""
-            self.emitters: list[Any] = []
-            self.started = False
-
-        def schedule(
-            self,
-            event_handler: Any,
-            path: str | Path,
-            recursive: bool = False,
-        ) -> None:
-            legacy_calls.append(
-                {
-                    "handler": event_handler,
-                    "path": path,
-                    "recursive": recursive,
-                }
-            )
-
-        def start(self) -> None:
-            self.started = True
-
-    with patch("maestral.manager.Observer", LegacyWatchdogObserver):
-        legacy_obs = m.manager._create_observer()
-
-    assert isinstance(legacy_obs, LegacyWatchdogObserver) and legacy_obs.started is True
-    assert legacy_calls == [
-        {
-            "handler": m.sync.fs_events,
-            "path": str(tmp_path),
-            "recursive": True,
-        }
-    ]
+    with patch("maestral.manager.Observer") as observer_type:
+        observer = observer_type.return_value
+        observer.schedule = create_autospec(modern if supports_filter else legacy)
+        assert m.manager._create_observer() is observer
+        options = {"event_filter": m.sync.fs_events.observer_event_filter()} if supports_filter else {}
+        observer.schedule.assert_called_once_with(m.sync.fs_events, str(tmp_path), recursive=True, **options)
+        observer.start.assert_called_once_with()
 
 
-def test_create_observer_translates_schedule_oserror_and_cleans_up(
-    m: Maestral, tmp_path: Path
-) -> None:
-    m.sync.dropbox_path = str(tmp_path)
-    stop_calls = 0
-
-    class FailingScheduleObserver:
-        def __init__(self, timeout: float = 40) -> None:
-            self.name = ""
-            self.emitters: list[Any] = []
-
-        def schedule(
-            self,
-            event_handler: Any,
-            path: str | Path,
-            *,
-            recursive: bool = False,
-            event_filter: list[type[FileSystemEvent]] | None = None,
-        ) -> None:
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def is_alive(self) -> bool:
-            return False
-
-        def stop(self) -> None:
-            nonlocal stop_calls
-            stop_calls += 1
-
-    with patch("maestral.manager.Observer", FailingScheduleObserver):
+def test_observer_schedule_error_stops_observer(m: Maestral) -> None:
+    with patch("maestral.manager.Observer") as observer_type:
+        observer = observer_type.return_value
+        observer.schedule.side_effect = OSError(errno.ENOSPC, "No space left on device")
         with pytest.raises(InotifyError, match="Inotify limit reached"):
             m.manager._create_observer()
-
-    assert stop_calls == 1
+        observer.stop.assert_called_once_with()
 
 
 @pytest.mark.skipif(not IS_LINUX, reason="Linux inotify kernel mask and read-traffic test")
-def test_linux_inotify_ignores_heavy_read_traffic_and_syncs_writes(
-    m: Maestral, tmp_path: Path
-) -> None:
+def test_linux_inotify_ignores_heavy_read_traffic_and_syncs_writes(m: Maestral, tmp_path: Path) -> None:
+    from watchdog.observers.inotify import InotifyObserver
     from watchdog.observers.inotify_c import InotifyConstants
+
+    if "event_filter" not in inspect.signature(InotifyObserver.schedule).parameters:
+        pytest.skip("Installed watchdog has no event_filter support")
 
     dbx = tmp_path / "Dropbox"
     dbx.mkdir()
 
     # Build a realistic nested tree before starting the observer.
-    files: list[Path] = []
     for d in range(25):
         sub = dbx / f"dir_{d:02d}"
         sub.mkdir()
         for f in range(10):
             p = sub / f"file_{f:02d}.txt"
             p.write_text(f"initial-{d}-{f}\n", encoding="utf-8")
-            files.append(p)
 
     m.sync.dropbox_path = str(dbx)
     m.sync.fs_events.enable()
@@ -297,9 +207,7 @@ def test_linux_inotify_ignores_heavy_read_traffic_and_syncs_writes(
 
         now = datetime.now(timezone.utc)
 
-        def _file_md(
-            dbx_path: str, rev: str, size: int, content_hash: str
-        ) -> FileMetadata:
+        def _file_md(dbx_path: str, rev: str, size: int, content_hash: str) -> FileMetadata:
             return FileMetadata(
                 name=os.path.basename(dbx_path),
                 path_lower=dbx_path.lower(),
@@ -354,9 +262,7 @@ def test_linux_inotify_ignores_heavy_read_traffic_and_syncs_writes(
                 shared=False,
             )
         )
-        m.sync.update_index_from_dbx_metadata(
-            _file_md("/dir_00/file_01.txt", "rev_01", 10, "old_hash_01")
-        )
+        m.sync.update_index_from_dbx_metadata(_file_md("/dir_00/file_01.txt", "rev_01", 10, "old_hash_01"))
         file_02_md = _file_md("/dir_00/file_02.txt", "rev_02", 10, "old_hash_02")
         m.sync.update_index_from_dbx_metadata(file_02_md)
 
@@ -442,7 +348,7 @@ def test_events_lost_triggers_safe_reconciliation_without_clearing_index(
     created = dbx / "created.txt"
     created.write_text("created during overflow\n", encoding="utf-8")
 
-    # Verify EventsLostEvent passes watchdog's EventEmitter filter and reaches on_any_event.
+    # Verify EventsLostEvent passes watchdog's EventEmitter filter and reaches on_events_lost.
     events_lost_cls = getattr(watchdog_events, "EventsLostEvent", None)
     if events_lost_cls is not None:
         lost_event = events_lost_cls(str(dbx), is_directory=True)
@@ -450,7 +356,7 @@ def test_events_lost_triggers_safe_reconciliation_without_clearing_index(
         assert any(isinstance(lost_event, cls) for cls in event_filter)
         m.sync.fs_events.dispatch(lost_event)
     else:
-        m.sync.fs_events.mark_events_lost()
+        m.sync.fs_events.on_events_lost(FileSystemEvent(str(dbx)))
 
     assert m.sync.fs_events.events_lost is True
     assert m.sync.wait_for_local_changes(timeout=1.0) is True
@@ -481,9 +387,7 @@ def test_events_lost_triggers_safe_reconciliation_without_clearing_index(
     }
 
 
-def test_events_lost_during_reconciliation_or_batch_preserves_cursor_for_followup(
-    m: Maestral, tmp_path: Path
-) -> None:
+def test_events_lost_during_reconciliation_or_batch_preserves_cursor_for_followup(m: Maestral, tmp_path: Path) -> None:
     dbx = tmp_path / "Dropbox"
     dbx.mkdir()
     m.sync.dropbox_path = str(dbx)
@@ -493,12 +397,12 @@ def test_events_lost_during_reconciliation_or_batch_preserves_cursor_for_followu
     m.sync.local_cursor = initial_cursor
 
     # 1) Loss occurring DURING reconciliation must keep events_lost armed and not advance cursor.
-    m.sync.fs_events.mark_events_lost()
+    m.sync.fs_events.on_events_lost(FileSystemEvent(str(dbx)))
     orig_scan = m.sync._get_local_changes_while_inactive
 
     def scan_with_mid_overflow(*args: Any, **kwargs: Any) -> Any:
         result = orig_scan(*args, **kwargs)
-        m.sync.fs_events.mark_events_lost()
+        m.sync.fs_events.on_events_lost(FileSystemEvent(str(dbx)))
         return result
 
     with (
@@ -512,7 +416,7 @@ def test_events_lost_during_reconciliation_or_batch_preserves_cursor_for_followu
     assert m.sync.wait_for_local_changes(timeout=0.5) is True
 
     # Clear for part 2.
-    assert m.sync.fs_events.consume_events_lost() is True
+    m.sync.fs_events.clear_events_lost()
 
     # 2) Loss occurring DURING list_local_changes() must also keep local_cursor unadvanced.
     f = dbx / "edit.txt"
@@ -522,7 +426,7 @@ def test_events_lost_during_reconciliation_or_batch_preserves_cursor_for_followu
     orig_clean = m.sync._clean_local_events
 
     def clean_with_overflow(events: Any) -> Any:
-        m.sync.fs_events.mark_events_lost()
+        m.sync.fs_events.on_events_lost(FileSystemEvent(str(dbx)))
         return orig_clean(events)
 
     with (

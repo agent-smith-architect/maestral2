@@ -199,24 +199,6 @@ class _Ignore:
         )
 
 
-_EVENT_TYPE_EVENTS_LOST: str | None = getattr(
-    _watchdog_events, "EVENT_TYPE_EVENTS_LOST", None
-)
-_EVENTS_LOST_CLS: type[FileSystemEvent] | None = getattr(
-    _watchdog_events, "EventsLostEvent", None
-)
-_OBSERVER_EVENT_CLASSES: dict[tuple[bool, str], type[FileSystemEvent]] = {
-    (False, EVENT_TYPE_CREATED): FileCreatedEvent,
-    (False, EVENT_TYPE_DELETED): FileDeletedEvent,
-    (False, EVENT_TYPE_MODIFIED): FileModifiedEvent,
-    (False, EVENT_TYPE_MOVED): FileMovedEvent,
-    (True, EVENT_TYPE_CREATED): DirCreatedEvent,
-    (True, EVENT_TYPE_DELETED): DirDeletedEvent,
-    (True, EVENT_TYPE_MODIFIED): DirModifiedEvent,
-    (True, EVENT_TYPE_MOVED): DirMovedEvent,
-}
-
-
 class FSEventHandler(FileSystemEventHandler):
     """A local file event handler
 
@@ -271,17 +253,17 @@ class FSEventHandler(FileSystemEventHandler):
         Returns the watchdog event classes consumed by this handler, plus
         ``EventsLostEvent`` when supported by the installed ``watchdog`` version.
         """
-        classes = [
-            cls
-            for is_dir, types in (
-                (False, self.file_event_types),
-                (True, self.dir_event_types),
-            )
-            for event_type in types
-            if (cls := _OBSERVER_EVENT_CLASSES.get((is_dir, event_type))) is not None
-        ]
-        if _EVENTS_LOST_CLS is not None:
-            classes.append(_EVENTS_LOST_CLS)
+        classes: list[type[FileSystemEvent]] = []
+        cls: type[FileSystemEvent]
+        for cls in (FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileMovedEvent):
+            if cls.event_type in self.file_event_types:
+                classes.append(cls)
+        for cls in (DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, DirMovedEvent):
+            if cls.event_type in self.dir_event_types:
+                classes.append(cls)
+        lost_event = getattr(_watchdog_events, "EventsLostEvent", None)
+        if lost_event is not None:
+            classes.append(lost_event)
         return classes
 
     @property
@@ -305,13 +287,9 @@ class FSEventHandler(FileSystemEventHandler):
             self._enabled = False
             self._events_lost = False
 
-            while True:
-                try:
-                    self.local_file_event_queue.get_nowait()
-                except Empty:
-                    break
+            self.drain_queued_events()
 
-    def mark_events_lost(self) -> None:
+    def on_events_lost(self, event: FileSystemEvent) -> None:
         """Records that watcher events were lost and wakes waiting upload workers."""
         with self.has_events:
             if not self._enabled:
@@ -319,12 +297,10 @@ class FSEventHandler(FileSystemEventHandler):
             self._events_lost = True
             self.has_events.notify_all()
 
-    def consume_events_lost(self) -> bool:
-        """Atomically returns and clears the pending events-lost flag."""
+    def clear_events_lost(self) -> None:
+        """Begin a new scan with no outstanding loss notices."""
         with self.has_events:
-            lost = self._events_lost
             self._events_lost = False
-            return lost
 
     def drain_queued_events(self) -> list[FileSystemEvent]:
         """Removes and returns all currently queued raw filesystem events."""
@@ -450,16 +426,6 @@ class FSEventHandler(FileSystemEventHandler):
         """
         # Ignore events if asked to do so.
         if not self._enabled:
-            return
-
-        # Reconcile against the sync index if the observer reports lost events.
-        if (
-            _EVENTS_LOST_CLS is not None and isinstance(event, _EVENTS_LOST_CLS)
-        ) or (
-            _EVENT_TYPE_EVENTS_LOST is not None
-            and event.event_type == _EVENT_TYPE_EVENTS_LOST
-        ):
-            self.mark_events_lost()
             return
 
         # Handle only whitelisted dir event types.
@@ -3608,7 +3574,7 @@ class SyncEngine:
         with self.sync_lock:
             # Consume any pre-scan event-loss marker before walking the filesystem so
             # losses occurring DURING the walk remain armed for a follow-up pass.
-            self.fs_events.consume_events_lost()
+            self.fs_events.clear_events_lost()
 
             # Finish or hold back any interrupted selective-sync exclusion cleanups
             # before scanning so surviving items are never renamed or re-uploaded.
@@ -3982,7 +3948,7 @@ class SyncEngine:
         was interrupted, call :meth:`upload_local_changes_while_inactive` instead.
         """
         with self.sync_lock:
-            if self.fs_events.consume_events_lost():
+            if self.fs_events.events_lost:
                 self._reconcile_after_events_lost()
                 return
             if self._pending_excluded_deletions:

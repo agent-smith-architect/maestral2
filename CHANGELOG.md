@@ -1,5 +1,8 @@
 ## v2.3.1
 
+* Prevent read-heavy workloads from overflowing the Linux file watcher on
+  supported watchdog versions. If the watcher reports lost changes, Maestral
+  checks the local folder against the existing index.
 * On macOS and Linux, `maestral history -n 10` fetches just the last ten
   matching changes. The default is 100.
 * The macOS menu distinguishes idle and active syncing, shows storage usage,
