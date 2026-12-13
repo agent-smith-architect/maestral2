@@ -103,6 +103,37 @@ def test_menu_action_error_includes_detail_and_log(tmp_path: Path, capsys: pytes
     assert not state.get("canToggle")
 
 
+@pytest.mark.parametrize("action", ["start", "pause", "resume", "status", "details"])
+def test_menu_lost_reply_only_alerts_for_actions(
+    action: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    login = tmp_path / "login.plist"
+    login.touch()
+    config = tmp_path / "profile.ini"
+    config.write_text(f"[auth]\naccount_id = linked\n[sync]\npath = {tmp_path}\n")
+    with (
+        patch.object(bridge, "get_conf_path", return_value=str(config)),
+        patch.object(bridge, "get_autostart_path", return_value=str(login)),
+        patch.object(bridge, "_launchctl") as launch,
+        patch.object(bridge, "wait_for_startup"),
+        patch.object(bridge, "is_running", return_value=True),
+        patch.object(bridge, "MaestralProxy") as proxy,
+    ):
+        launch.return_value.returncode = 0
+        daemon = proxy.return_value.__enter__.return_value
+        daemon.fatal_errors = []
+        # The command may already have succeeded when its status reply is lost.
+        daemon.get_status_summary.side_effect = bridge.CommunicationError("lost connection")
+        bridge.main(action)
+    state = json.loads(capsys.readouterr().out)
+    assert state["starting"] and not state["canStart"]
+    assert state["folder"] == str(tmp_path)
+    if action in ("status", "details"):
+        assert "errorDetail" not in state
+    else:
+        assert action in state["errorDetail"].lower()
+
+
 def test_login_item_identifies_menu_app(tmp_path: Path) -> None:
     with (
         patch.object(Path, "home", return_value=tmp_path),

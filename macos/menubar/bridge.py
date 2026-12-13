@@ -48,14 +48,13 @@ def main(action: str) -> None:
             if started.returncode:
                 raise RuntimeError(started.stderr.strip() or "launchd could not start the sync service.")
             wait_for_startup(profile, timeout=10)
-            action = "status"
         with MaestralProxy(profile, fallback=False) as daemon:
             if action == "pause":
                 daemon.stop_sync()
             elif action == "resume":
                 if not daemon.fatal_errors:
                     daemon.start_sync()
-            elif action not in ("status", "details"):
+            elif action not in ("start", "status", "details"):
                 raise ValueError(f"Unknown action: {action}")
 
             options = {"include_details": True} if action == "details" else {}
@@ -115,6 +114,13 @@ def main(action: str) -> None:
                     status="Couldn’t read sync settings",
                     errorDetail="Check the default Maestral profile with maestral config-files.",
                 )
+        if action in ("start", "pause", "resume"):
+            # The daemon may have acted before the connection dropped.
+            result.setdefault(
+                "errorDetail",
+                f"The sync service didn’t confirm the {action} request. "
+                "Reopen the menu to check sync status before trying again.",
+            )
     except Exception as exc:
         result["status"] = {
             "start": "Couldn’t start the sync service",
