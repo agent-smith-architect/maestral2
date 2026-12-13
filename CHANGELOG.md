@@ -1,3 +1,12 @@
+## v2.3.2
+
+* Upload-only profiles now skip downloads at startup. Queued and failed
+  downloads stay pending until downloads are enabled.
+* The CLI and Mac menu show "Starting sync..." while the foreground service
+  checks account access. The menu waits to offer Pause or Resume until
+  setup finishes.
+* Fixed CLI startup on Click 8.2.
+
 ## v2.3.1
 
 * Prevent read-heavy workloads from overflowing the Linux file watcher on
