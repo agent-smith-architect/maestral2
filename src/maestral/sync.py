@@ -2529,6 +2529,16 @@ class SyncEngine:
             return None
 
         if equal_but_for_unicode_norm(index_entry.dbx_path_cased, dbx_path_cased):
+            indexed_local = self.to_local_path_from_cased(index_entry.dbx_path_cased)
+            if local_path != indexed_local and exists(indexed_local):
+                try:
+                    same_item = osp.samestat(
+                        os.lstat(local_path), os.lstat(indexed_local)
+                    )
+                except OSError:
+                    same_item = False
+                if not same_item:
+                    return None
             return index_entry
 
         return None
@@ -4416,16 +4426,21 @@ class SyncEngine:
         Checks for other items in the same directory with a different name but the same
         normalization.
 
-        :param event: SyncEvent for local created or moved event.
+        :param event: SyncEvent for local created, modified, or moved event.
         :returns: Whether a case conflict was detected and handled.
         """
-        if not (event.is_added or event.is_moved):
+        if not (event.is_added or event.is_changed or event.is_moved):
+            return False
+
+        # Never treat the canonical indexed item itself as a colliding sibling; this
+        # also preserves the fast path for ordinary edits without scanning directories.
+        if self.get_index_entry_for_local_path(event.local_path) is not None:
             return False
 
         dirname, basename = osp.split(event.local_path)
         equivalent_paths = get_existing_equivalent_paths(basename, root=dirname)
 
-        if len(equivalent_paths) > 1:
+        if len(equivalent_paths) > 1 and event.local_path in equivalent_paths:
             # We have different file names that would map to the same normalized path!
             conflict_path = next(p for p in equivalent_paths if p != event.local_path)
 
@@ -4450,7 +4465,12 @@ class SyncEngine:
                     with self._preserve_exclusions_across_move(
                         event.local_path, local_path_cc
                     ):
-                        move(event.local_path, local_path_cc, raise_error=True)
+                        move(
+                            event.local_path,
+                            local_path_cc,
+                            raise_error=True,
+                            overwrite=False,
+                        )
 
                 self.rescan(local_path_cc)
 
@@ -5108,6 +5128,21 @@ class SyncEngine:
             self._logger.debug(
                 'Skipping deletion of unindexed local path "%s"', event.dbx_path
             )
+            return SyncStatus.Skipped
+
+        indexed_local = self.to_local_path_from_cased(index_entry.dbx_path_cased)
+        if (
+            self.get_index_entry_for_local_path(event.local_path) is None
+            and self._exists_with_given_casing(indexed_local)
+        ):
+            # Deleting an unindexed colliding sibling must never delete the surviving
+            # indexed item on Dropbox or clear its pending upload state.
+            self._logger.debug(
+                'Skipping deletion of colliding sibling "%s": indexed item "%s" still exists',
+                event.dbx_path,
+                index_entry.dbx_path_cased,
+            )
+            self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
 
         local_rev = index_entry.rev

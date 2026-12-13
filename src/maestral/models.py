@@ -444,7 +444,7 @@ class SyncEvent(Model):
             ChangeType.Added,
             ChangeType.Modified,
         }:
-            entry = sync_engine.get_index_entry(dbx_path_lower)
+            entry = sync_engine.get_index_entry_for_local_path(os.fsdecode(to_path))
             if entry is None:
                 # Item is new to us.
                 change_type = ChangeType.Added
