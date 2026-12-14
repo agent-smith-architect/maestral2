@@ -1,5 +1,7 @@
+import errno
+import os
 from datetime import datetime, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -15,7 +17,7 @@ from maestral.client import (
     convert_shared_link_metadata,
     convert_space_usage,
 )
-from maestral.exceptions import NotLinkedError
+from maestral.exceptions import InsufficientSpaceError, NotLinkedError
 from maestral.keyring import CredentialStorage
 
 # ==== DropboxClient tests =============================================================
@@ -441,3 +443,199 @@ def test_convert_sharedlink_metdata():
 
     assert md.link_permissions.effective_audience is core.LinkAudience.NoOne
     assert md.link_permissions.require_password is False
+
+
+# ==== account state write suppression & quota batching tests ==========================
+
+
+def _make_dbx_full_account(
+    *,
+    email: str = "alice@example.com",
+    display_name: str = "Alice",
+    abbreviated_name: str = "AL",
+    account_type: users_common.AccountType = users_common.AccountType.basic,
+    root_info: common.RootInfo | None = None,
+) -> users.FullAccount:
+    return users.FullAccount(
+        account_id="dbid:" + "a" * 35,
+        name=users.Name(
+            given_name="Alice",
+            surname="Liddell",
+            display_name=display_name,
+            abbreviated_name=abbreviated_name,
+            familiar_name="Alice",
+        ),
+        email=email,
+        email_verified=True,
+        profile_photo_url=None,
+        disabled=False,
+        country="US",
+        locale="en",
+        referral_link="https://db.tt/example",
+        team=None,
+        team_member_id=None,
+        is_paired=False,
+        account_type=account_type,
+        root_info=root_info
+        or common.UserRootInfo(root_namespace_id="ns_root", home_namespace_id="ns_home"),
+    )
+
+
+def _make_individual_space_usage(used: int, allocated: int = 1000) -> users.SpaceUsage:
+    return users.SpaceUsage(
+        used=used,
+        allocation=users.SpaceAllocation.individual(
+            users.IndividualSpaceAllocation(allocated=allocated)
+        ),
+    )
+
+
+def test_account_metadata_updates_suppress_noop_writes_and_retry_failures(client):
+    fake_dbx = Mock()
+    fake_dbx.users_get_current_account.return_value = _make_dbx_full_account()
+    fake_dbx.with_path_root.return_value = fake_dbx
+    client._dbx_base = fake_dbx
+    client._dbx = fake_dbx
+
+    state_path = client._state.config_path
+
+    # Failed first save rolls back state and namespace_id so retry persists everything.
+    with (
+        patch.object(
+            client._state, "save", side_effect=OSError(errno.ENOSPC, "disk full")
+        ),
+        pytest.raises(InsufficientSpaceError),
+    ):
+        client.get_account_info()
+    assert client._state.get("account", "email") == ""
+    assert client._state.get("account", "path_root_nsid") == ""
+    assert client.namespace_id == ""
+
+    with patch.object(client._state, "save", wraps=client._state.save) as save_spy:
+        client.get_account_info()
+        assert save_spy.call_count == 1
+        assert client._state.get("account", "email") == "alice@example.com"
+        assert client._state.get("account", "path_root_nsid") == "ns_home"
+        assert client.namespace_id == "ns_home"
+
+        # Repeated identical account metadata fetches do not rewrite maestral.state.
+        ino_before = os.stat(state_path).st_ino
+        client.get_account_info()
+        client.get_account_info()
+        assert save_spy.call_count == 1
+        assert os.stat(state_path).st_ino == ino_before
+
+        # An actual metadata change triggers one atomic save.
+        fake_dbx.users_get_current_account.return_value = _make_dbx_full_account(
+            display_name="Alice Updated"
+        )
+        client.get_account_info()
+        assert save_spy.call_count == 2
+        assert client._state.get("account", "display_name") == "Alice Updated"
+
+        # update_path_root keeps its explicit write path outside no-op suppression.
+        user_root = core.UserRootInfo(
+            root_namespace_id="ns_root", home_namespace_id="ns_home"
+        )
+        client.update_path_root(user_root)
+        assert save_spy.call_count == 3
+        client.update_path_root(user_root)
+        assert save_spy.call_count == 4
+
+        # If backing file is removed externally, next identical call still persists.
+        os.unlink(state_path)
+        client.get_account_info()
+        assert save_spy.call_count == 5
+        assert os.path.exists(state_path)
+
+
+def test_get_space_usage_batches_single_save_suppresses_noops_and_rolls_back(client):
+    fake_dbx = Mock()
+    fake_dbx.users_get_space_usage.return_value = _make_individual_space_usage(
+        used=500, allocated=1000
+    )
+    client._dbx_base = fake_dbx
+    client._dbx = fake_dbx
+    state_path = client._state.config_path
+
+    with patch.object(client._state, "save", wraps=client._state.save) as save_spy:
+        client.get_space_usage()
+        # Both usage and usage_type persisted together in one atomic save.
+        assert save_spy.call_count == 1
+        assert client._state.get("account", "usage") == "50.0% of 1.0 KB used"
+        assert client._state.get("account", "usage_type") == "individual"
+
+        # Repeated identical quota values perform zero disk saves.
+        ino_before = os.stat(state_path).st_ino
+        client.get_space_usage()
+        assert save_spy.call_count == 1
+        assert os.stat(state_path).st_ino == ino_before
+
+        # Quota change with save failure rolls back both fields atomically; retry saves once.
+        team_usage = users.SpaceUsage(
+            used=100,
+            allocation=users.SpaceAllocation.team(
+                users.TeamSpaceAllocation(
+                    used=600,
+                    allocated=1000,
+                    user_within_team_space_allocated=0,
+                    user_within_team_space_limit_type=team_common.MemberSpaceLimitType.alert_only,
+                )
+            ),
+        )
+        fake_dbx.users_get_space_usage.return_value = team_usage
+        with (
+            patch.object(
+                client._state, "save", side_effect=OSError(errno.ENOSPC, "disk full")
+            ),
+            pytest.raises(OSError),
+        ):
+            client.get_space_usage()
+        assert client._state.get("account", "usage") == "50.0% of 1.0 KB used"
+        assert client._state.get("account", "usage_type") == "individual"
+
+        client.get_space_usage()
+        assert save_spy.call_count == 2
+        assert client._state.get("account", "usage") == "60.0% of 1.0 KB used"
+        assert client._state.get("account", "usage_type") == "team"
+
+
+def test_link_preserves_pending_state_buffering_and_single_atomic_flush(client):
+    fake_dbx = Mock()
+    fake_dbx.users_get_current_account.return_value = _make_dbx_full_account()
+    fake_dbx.with_path_root.return_value = fake_dbx
+
+    with (
+        patch.object(client, "_build_sdk", return_value=(fake_dbx, fake_dbx)),
+        patch.object(client._cred_storage, "save_creds"),
+        patch.object(client._state, "save", wraps=client._state.save) as save_spy,
+    ):
+        res = client.link(refresh_token="refresh-tok")
+
+    assert res == 0
+    # link() buffers account + path_root updates and flushes once atomically.
+    assert save_spy.call_count == 1
+    assert client._pending_link_state_updates is None
+    assert client._state.get("account", "email") == "alice@example.com"
+    assert client._state.get("account", "path_root_nsid") == "ns_root"
+    assert client._state.get("account", "path_root_type") == "user"
+
+    # When get_account_info / update_path_root run directly while pending buffering
+    # is active, they append to the buffer without saving prematurely.
+    buffered: list[tuple[str, str, object]] = []
+    client._pending_link_state_updates = buffered
+    try:
+        with patch.object(client._state, "save", wraps=client._state.save) as save_spy:
+            client.get_account_info()
+            client.update_path_root(
+                core.TeamRootInfo(
+                    root_namespace_id="ns_team",
+                    home_namespace_id="ns_home",
+                    home_path="/Alice",
+                )
+            )
+        assert save_spy.call_count == 0
+        assert ("account", "email", "alice@example.com") in buffered
+        assert ("account", "path_root_nsid", "ns_team") in buffered
+    finally:
+        client._pending_link_state_updates = None

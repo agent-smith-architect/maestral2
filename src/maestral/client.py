@@ -891,14 +891,16 @@ class DropboxClient:
                 ("account", "abbreviated_name", res.name.abbreviated_name),
                 ("account", "type", account_type.value),
             ]
+            new_home_nsid: str | None = None
             if not self._namespace_id:
-                home_nsid = res.root_info.home_namespace_id
-                self._namespace_id = home_nsid
-                updates.append(("account", "path_root_nsid", home_nsid))
+                new_home_nsid = res.root_info.home_namespace_id
+                updates.append(("account", "path_root_nsid", new_home_nsid))
             if self._pending_link_state_updates is not None:
                 self._pending_link_state_updates.extend(updates)
             else:
-                self._state.set_many(updates)
+                self._state.set_many(updates, skip_if_unchanged=True)
+            if new_home_nsid is not None:
+                self._namespace_id = new_home_nsid
 
         account_info = convert_full_account(res)
         if self._pending_link_state_updates is None:
@@ -933,8 +935,13 @@ class DropboxClient:
         space_usage = f"{percent:.1%} of {natural_size(allocated)} used"
 
         # Save results to config.
-        self._state.set("account", "usage", space_usage)
-        self._state.set("account", "usage_type", usage_type)
+        self._state.set_many(
+            [
+                ("account", "usage", space_usage),
+                ("account", "usage_type", usage_type),
+            ],
+            skip_if_unchanged=True,
+        )
 
         return convert_space_usage(res)
 

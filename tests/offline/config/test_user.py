@@ -1,4 +1,7 @@
 import configparser as cp
+import errno
+import os
+from unittest.mock import patch
 
 import pytest
 from packaging.version import Version
@@ -84,3 +87,154 @@ def test_update(config):
 
         with pytest.raises(cp.NoOptionError):
             conf.get("sync", "path")
+
+
+def test_set_many_skip_if_unchanged_preserves_default_and_safety_semantics(tmp_path):
+    path = tmp_path / "opt-in.ini"
+    conf = UserConfig(
+        str(path),
+        defaults={"account": {"email": "orig@example.com", "usage": "10%"}},
+        version=CONF_VERSION,
+        backup=False,
+    )
+
+    with patch.object(conf, "save", wraps=conf.save) as save_spy:
+        # Global set()/set_many() keep saving unconditionally by default.
+        conf.set("account", "email", "orig@example.com")
+        conf.set_many([("account", "email", "orig@example.com")])
+        assert save_spy.call_count == 2
+
+        # Opt-in skip_if_unchanged suppresses redundant saves when already persisted.
+        ino_before = os.stat(path).st_ino
+        conf.set_many(
+            [("account", "email", "orig@example.com"), ("account", "usage", "10%")],
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 2
+        assert os.stat(path).st_ino == ino_before
+
+        # Changing any value triggers a single atomic save.
+        conf.set_many(
+            [("account", "email", "new@example.com"), ("account", "usage", "10%")],
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 3
+        assert "new@example.com" in path.read_text(encoding="utf-8")
+
+        # save=False updates memory without writing; a subsequent save=True with the
+        # same value sees disk contents still differ and flushes to disk.
+        conf.set_many(
+            [("account", "usage", "25%")],
+            save=False,
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 3
+        assert conf.get("account", "usage") == "25%"
+        assert "25%" not in path.read_text(encoding="utf-8")
+
+        conf.set_many(
+            [("account", "usage", "25%")],
+            save=True,
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 4
+        assert "25%" in path.read_text(encoding="utf-8")
+
+        # Now clean again: repeat call skips disk save.
+        conf.set_many(
+            [("account", "usage", "25%")],
+            save=True,
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 4
+
+        # External modification on disk forces a save even for unchanged values.
+        path.write_text("[account]\nemail = stale@example.com\n", encoding="utf-8")
+        conf.set_many(
+            [("account", "usage", "25%")],
+            save=True,
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 5
+        assert "new@example.com" in path.read_text(encoding="utf-8")
+
+        # External deletion of backing file forces a save even for unchanged values.
+        os.unlink(path)
+        conf.set_many(
+            [("account", "usage", "25%")],
+            save=True,
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 6
+        assert path.exists()
+
+
+def test_set_many_skip_if_unchanged_first_save_and_failed_write_retry(tmp_path):
+    # load=False leaves config unsaved on disk; first save must still write even when
+    # values match in-memory defaults.
+    path = tmp_path / "first-save.ini"
+    conf = UserConfig(
+        str(path),
+        defaults={"account": {"email": "", "usage": ""}},
+        version=CONF_VERSION,
+        load=False,
+        backup=False,
+    )
+    assert not path.exists()
+
+    with patch.object(conf, "save", wraps=conf.save) as save_spy:
+        conf.set_many([("account", "email", "")], skip_if_unchanged=True)
+        assert save_spy.call_count == 1
+        assert path.exists()
+
+        # Subsequent no-op call skips save.
+        conf.set_many([("account", "email", "")], skip_if_unchanged=True)
+        assert save_spy.call_count == 1
+
+    # Validation error rolls back without touching disk or dirty state.
+    with (
+        patch.object(conf, "save", wraps=conf.save) as save_spy,
+        pytest.raises(ValueError),
+    ):
+        conf.set_many(
+            [("account", "email", "bad-rollback@example.com"), ("account", "usage", 123)],
+            skip_if_unchanged=True,
+        )
+    assert save_spy.call_count == 0
+    assert conf.get("account", "email") == ""
+
+    # Failed save rolls back in-memory state so retrying the same update writes cleanly.
+    with (
+        patch.object(conf, "save", side_effect=OSError(errno.ENOSPC, "disk full")),
+        pytest.raises(OSError),
+    ):
+        conf.set_many(
+            [("account", "email", "retry@example.com"), ("account", "usage", "50%")],
+            skip_if_unchanged=True,
+        )
+    assert conf.get("account", "email") == ""
+    assert conf.get("account", "usage") == ""
+
+    with patch.object(conf, "save", wraps=conf.save) as save_spy:
+        conf.set_many(
+            [("account", "email", "retry@example.com"), ("account", "usage", "50%")],
+            skip_if_unchanged=True,
+        )
+        assert save_spy.call_count == 1
+        assert conf.get("account", "email") == "retry@example.com"
+        assert "retry@example.com" in path.read_text(encoding="utf-8")
+
+    # Failed flush of prior save=False leaves disk stale so retry with identical
+    # values still persists.
+    conf.set_many([("account", "usage", "75%")], save=False)
+    with (
+        patch.object(conf, "save", side_effect=OSError(errno.ENOSPC, "disk full")),
+        pytest.raises(OSError),
+    ):
+        conf.set_many([("account", "usage", "75%")], skip_if_unchanged=True)
+    assert "75%" not in path.read_text(encoding="utf-8")
+
+    with patch.object(conf, "save", wraps=conf.save) as save_spy:
+        conf.set_many([("account", "usage", "75%")], skip_if_unchanged=True)
+        assert save_spy.call_count == 1
+        assert "75%" in path.read_text(encoding="utf-8")

@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import configparser as cp
 import copy
+import io
 import logging
 import os
 import os.path as osp
@@ -313,12 +314,29 @@ class UserConfig(DefaultsConfig):
         with self._lock:
             super().save()
 
+    def _matches_disk_contents(self) -> bool:
+        buf = io.StringIO()
+        self.write(buf)
+        serialized = buf.getvalue().encode("utf-8")
+        try:
+            with open(self.config_path, "rb") as f:
+                return f.read(len(serialized) + 1) == serialized
+        except OSError:
+            return False
+
     def set_many(
-        self, updates: Iterable[tuple[str, str, Any]], save: bool = True
+        self,
+        updates: Iterable[tuple[str, str, Any]],
+        save: bool = True,
+        *,
+        skip_if_unchanged: bool = False,
     ) -> None:
         """
         Atomically validate and apply multiple ``(section, option, value)`` updates.
         Restores prior in-memory values if validation or persistence fails.
+
+        When ``skip_if_unchanged`` is True and ``save`` is True, skips writing to disk
+        if the serialized config already matches the existing file on disk.
         """
         update_list = list(updates)
         if not update_list:
@@ -372,7 +390,7 @@ class UserConfig(DefaultsConfig):
                     if self.get_default(section, option) is NoDefault:
                         self.set_default(section, option, value)
                     self._set(section, option, value)
-                if save:
+                if save and not (skip_if_unchanged and self._matches_disk_contents()):
                     self.save()
             except Exception:
                 for (
