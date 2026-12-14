@@ -67,6 +67,7 @@ __all__ = ["SyncManager"]
 
 DROPBOX_API_HOSTNAME = "https://" + API_HOST
 _MIGRATION_DIR_PREFIX = ".maestral-migration-"
+_IDLE_ROOT_CHECK_INTERVAL = 5 * 60  # seconds
 
 
 P = ParamSpec("P")
@@ -1404,6 +1405,7 @@ class SyncManager:
         cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
+        next_root_check = 0.0
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
                 with self._handle_sync_thread_errors(running, autostart, gen):
@@ -1414,10 +1416,12 @@ class SyncManager:
                     if not self._is_current_generation(gen, running):
                         return
 
-                    # Check for root namespace updates. Don't apply any remote
-                    # changes in case of a changed root path.
-                    if self.check_and_update_path_root(expected_generation=gen):
-                        return
+                    # Only space out idle checks. Verify the namespace before every
+                    # download and stop here if the Dropbox folder has moved.
+                    if has_changes or time.monotonic() >= next_root_check:
+                        if self.check_and_update_path_root(expected_generation=gen):
+                            return
+                        next_root_check = time.monotonic() + _IDLE_ROOT_CHECK_INTERVAL
 
                     if not self._is_current_generation(gen, running):
                         return

@@ -331,6 +331,58 @@ def test_startup_respects_download_setting(m: Maestral, tmp_path: Path, download
     push.assert_called_once_with()
 
 
+def test_idle_root_checks_are_spaced_but_changes_always_check(m: Maestral) -> None:
+    from maestral.exceptions import PathRootError
+
+    mgr = m.manager
+    mgr.running.set()
+    mgr.startup_completed.set()
+    checks = []
+    downloads = []
+    polls = iter(
+        [
+            (60, False),
+            (120, False),
+            (150, PathRootError("root changed")),
+            (180, True),
+            (420, False),
+            (480, False),
+            (500, True),
+        ]
+    )
+
+    def poll(_cursor: str) -> bool:
+        now, changed = next(polls)
+        clock.monotonic.return_value = now
+        if isinstance(changed, PathRootError):
+            raise changed
+        return changed
+
+    def check(**kwargs: int) -> bool:
+        checks.append(clock.monotonic())
+        # A migration on the final poll must prevent the download.
+        return clock.monotonic() == 500
+
+    with (
+        mock.patch("maestral.manager.time") as clock,
+        mock.patch.object(m.sync, "wait_for_remote_changes", side_effect=poll),
+        mock.patch.object(mgr, "check_and_update_path_root", side_effect=check),
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present") as present,
+        mock.patch.object(
+            m.sync,
+            "download_sync_cycle",
+            side_effect=lambda: downloads.append(clock.monotonic()),
+        ),
+        mock.patch.object(m.client, "get_space_usage"),
+    ):
+        clock.monotonic.return_value = 0
+        mgr.download_worker(mgr.running, mgr.startup_completed, mgr.autostart)
+
+    assert checks == [60, 150, 180, 480, 500]
+    assert downloads == [180]
+    assert present.call_count == 5
+
+
 def test_download_worker_logs_idle_after_space_usage_rate_limit(
     m: Maestral, tmp_path: Path
 ) -> None:

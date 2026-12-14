@@ -24,6 +24,23 @@ def download(root: Path, path: str, kind: ItemType = ItemType.File) -> SyncEvent
     )
 
 
+def test_remote_batch_only_saves_changed_exclusions(m: Maestral, tmp_path: Path) -> None:
+    sync = m.sync
+    sync.dropbox_path = str(tmp_path)
+    sync.excluded_items = {"/skip", "/keep"}
+    deleted = download(tmp_path, "/skip", ItemType.Folder)
+    deleted.change_type = ChangeType.Removed
+
+    with patch.object(sync._conf, "save", wraps=sync._conf.save) as save:
+        sync.apply_remote_changes([download(tmp_path, "/skip/file")])
+        save.assert_not_called()
+        sync.apply_remote_changes([deleted])
+        save.assert_called_once_with()
+
+    assert sync.excluded_items == {"/keep"}
+    assert sync._conf.get("sync", "excluded_items") == ["/keep"]
+
+
 @pytest.mark.parametrize("error", [DropboxConnectionError, CancelledError])
 def test_interrupted_download_releases_active_and_queued_items(
     m: Maestral, tmp_path: Path, error: type[Exception]

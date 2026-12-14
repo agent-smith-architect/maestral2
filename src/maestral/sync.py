@@ -5722,8 +5722,8 @@ class SyncEngine:
                     track(event)
 
             removed_exclusions = self.excluded_items - new_excluded
-            self.excluded_items = new_excluded
             if removed_exclusions:
+                self.excluded_items = new_excluded
                 self.update_pending_exclusions_for_include(new_excluded, removed_exclusions)
 
             bound_create_local = self._bind_current_cancel(self._create_local_entry)
