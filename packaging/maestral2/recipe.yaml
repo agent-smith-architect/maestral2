@@ -1,6 +1,6 @@
 package:
   name: maestral2
-  version: 2.3.6
+  version: 2.3.7
 source:
   path: ../..
 build:

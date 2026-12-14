@@ -1,3 +1,11 @@
+## v2.3.7
+
+* Maestral skips saving unchanged account details, storage usage and
+  exclusion lists. When storage usage changes, it saves both fields together.
+* While idle, Maestral checks for a change to the Dropbox root folder about
+  every five minutes. It still checks at startup, before each batch of
+  remote changes and whenever Dropbox reports a root folder error.
+
 ## v2.3.6
 
 * After a disconnect or cancellation, interrupted uploads and downloads
