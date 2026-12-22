@@ -5,14 +5,11 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os
-import threading
 import time
-import warnings
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, InvalidStateError
 from logging.handlers import RotatingFileHandler
-from typing import Any, TextIO
 
 from .config import MaestralConfig
 from .utils import sanitize_string
@@ -29,7 +26,7 @@ __all__ = [
     "LOG_FMT_LONG",
     "LOG_FMT_SHORT",
     "setup_logging",
-    "unregister_watchdog_warning_sink",
+    "detach_watchdog_handlers",
 ]
 
 LOG_FMT_LONG = logging.Formatter(
@@ -207,63 +204,11 @@ def scoped_logger(module_name: str, config_name: str = "maestral") -> logging.Lo
     return logging.getLogger(scoped_logger_name(module_name, config_name))
 
 
-_WATCHDOG_SINKS_LOCK = threading.Lock()
-_WATCHDOG_SINKS: dict[str, logging.Logger] = {}
-_ORIG_SHOWWARNING: Any = None
-
-
-def _watchdog_showwarning(
-    message: Warning | str,
-    category: type[Warning],
-    filename: str,
-    lineno: int,
-    file: TextIO | None = None,
-    line: str | None = None,
-) -> None:
-    if "watchdog" in str(filename).lower():
-        with _WATCHDOG_SINKS_LOCK:
-            sinks = list(_WATCHDOG_SINKS.values())
-        if sinks:
-            text = sanitize_string(
-                f"{category.__name__} ({os.path.basename(str(filename))}:{lineno}): {message}"
-            )
-            for sink in sinks:
-                sink.warning("%s", text)
-            return
-    if _ORIG_SHOWWARNING is not None:
-        _ORIG_SHOWWARNING(message, category, filename, lineno, file=file, line=line)
-
-
-def _register_watchdog_warning_sink(
-    config_name: str, handlers: Sequence[logging.Handler]
-) -> None:
-    global _ORIG_SHOWWARNING
-    sink = logging.getLogger(scoped_logger_name("maestral.watchdog", config_name))
-    sink.propagate = False
-    sink.setLevel(logging.WARNING)
-    for existing in list(sink.handlers):
-        sink.removeHandler(existing)
+def detach_watchdog_handlers(handlers: Sequence[logging.Handler]) -> None:
+    """Removes external log handlers previously attached to the ``watchdog`` logger."""
+    watchdog_logger = logging.getLogger("watchdog")
     for h in handlers:
-        sink.addHandler(h)
-    with _WATCHDOG_SINKS_LOCK:
-        _WATCHDOG_SINKS[config_name] = sink
-        if warnings.showwarning is not _watchdog_showwarning:
-            _ORIG_SHOWWARNING = warnings.showwarning
-            warnings.showwarning = _watchdog_showwarning
-
-
-def unregister_watchdog_warning_sink(config_name: str) -> None:
-    """Removes the watchdog warning log sink for ``config_name``."""
-    global _ORIG_SHOWWARNING
-    with _WATCHDOG_SINKS_LOCK:
-        sink = _WATCHDOG_SINKS.pop(config_name, None)
-        if not _WATCHDOG_SINKS and warnings.showwarning is _watchdog_showwarning:
-            if _ORIG_SHOWWARNING is not None:
-                warnings.showwarning = _ORIG_SHOWWARNING
-            _ORIG_SHOWWARNING = None
-    if sink is not None:
-        for existing in list(sink.handlers):
-            sink.removeHandler(existing)
+        watchdog_logger.removeHandler(h)
 
 
 def setup_logging(
@@ -330,12 +275,17 @@ def setup_logging(
         root_logger.addHandler(log_handler_stream)
         handlers.append(log_handler_stream)
 
-    # Route watchdog Python warnings (e.g. inotify RuntimeWarning) into external logs
-    # without polluting internal status or fatal-error handlers.
+    # Route watchdog warnings/errors (e.g. inotify queue overflow, unable to watch)
+    # into external log channels without polluting internal status or fatal_errors.
     watchdog_handlers = [
         h for h in handlers if not isinstance(h, SdNotificationHandler)
     ]
     if watchdog_handlers:
-        _register_watchdog_warning_sink(config_name, watchdog_handlers)
+        watchdog_logger = logging.getLogger("watchdog")
+        watchdog_logger.propagate = False
+        if watchdog_logger.level == logging.NOTSET:
+            watchdog_logger.setLevel(logging.WARNING)
+        for h in watchdog_handlers:
+            watchdog_logger.addHandler(h)
 
     return handlers

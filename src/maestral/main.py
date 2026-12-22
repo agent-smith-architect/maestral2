@@ -80,9 +80,9 @@ from .logging import (
     LOG_FMT_SHORT,
     AwaitableHandler,
     CachedHandler,
+    detach_watchdog_handlers,
     scoped_logger,
     setup_logging,
-    unregister_watchdog_warning_sink,
 )
 from .manager import SyncManager
 from .models import SyncErrorEntry, SyncEvent, SyncStatus
@@ -2146,7 +2146,7 @@ class Maestral:
         )
 
     def _close_root_log_handlers(self) -> None:
-        unregister_watchdog_warning_sink(self.config_name)
+        detach_watchdog_handlers(getattr(self, "_external_log_handlers", ()))
         for handler in list(self._root_logger.handlers):
             self._root_logger.removeHandler(handler)
             handler.close()

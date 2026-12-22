@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -364,24 +363,22 @@ def test_disconnect_logs_interruption_cause_at_info(m: Maestral, caplog) -> None
     assert "Connection lost" in messages
 
 
-def test_watchdog_runtime_warning_routed_to_maestral_log_without_status_pollution(
+def test_watchdog_logger_warnings_routed_to_maestral_log_without_status_pollution(
     m: Maestral,
 ) -> None:
-    """Observability: watchdog warnings appear in maestral.log, not status/fatal_errors."""
+    """Observability: watchdog logger warnings (e.g. overflow/unwatchable dirs)
+    appear in maestral.log without polluting status or fatal_errors."""
     log_path = Path(get_log_path("maestral", f"{m.config_name}.log"))
     status_before = m._log_handler_info_cache.get_last_message()
 
-    warnings.showwarning(
-        RuntimeWarning("Callback with id '1' already exists for watch wd=-1"),
-        RuntimeWarning,
-        "/opt/env/site-packages/watchdog/observers/inotify.py",
-        631,
+    logging.getLogger("watchdog.observers.inotify_buffer").warning(
+        "Event queue overflow detected"
     )
 
     for h in m._external_log_handlers:
         h.flush()
 
     log_text = log_path.read_text(encoding="utf-8")
-    assert "Callback with id '1' already exists" in log_text
+    assert "Event queue overflow detected" in log_text
     assert m._log_handler_info_cache.get_last_message() == status_before
     assert m.fatal_errors == []
