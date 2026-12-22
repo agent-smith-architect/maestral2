@@ -75,6 +75,7 @@ from .core import (
     FolderMetadata,
     ListFolderResult,
     Metadata,
+    PersonalSpaceUsage,
     WriteMode,
 )
 from .database.core import Database
@@ -86,11 +87,14 @@ from .exceptions import (
     CancelledError,
     DatabaseError,
     DataChangedError,
+    DropboxConnectionError,
+    DropboxServerError,
     FileConflictError,
     FolderConflictError,
     InsufficientSpaceError,
     InvalidDbidError,
     IsAFolderError,
+    MaestralApiError,
     NoDropboxDirError,
     NotAFolderError,
     NotFoundError,
@@ -306,12 +310,16 @@ class SyncEngine:
         # Data structures for user information.
         self.activity = ActivityTree()
         self._quota_lock = threading.Lock()
-        self._upload_quota_paused = False
+        self._quota_free_bytes: int | None = None
         self._upload_quota_message = (
             "You do not have enough space on Dropbox to move or copy the files."
         )
+        self._upload_error_seq = 0
+        self._download_error_seq = 0
+        self._sync_error_clear_seq = 0
         self._last_cursor_save_mono = 0.0
         self._last_full_local_scan_mono = 0.0
+        self._mignore_reloaded_for_batch = False
 
         # Initialize SQLite database.
         self._db_path = get_data_path("maestral", f"{self.config_name}.db")
@@ -582,6 +590,7 @@ class SyncEngine:
                         MatchQuery(SyncErrorEntry.type, "SymlinkError"),
                     )
                     self._sync_errors_table.delete(query)
+                self._sync_error_clear_seq += 1
 
     @property
     def database_path(self) -> str:
@@ -1517,6 +1526,7 @@ class SyncEngine:
                 self._history_table.clear()
                 self._sync_errors_table.clear()
                 self._hash_table.clear()
+        self._sync_error_clear_seq += 1
 
         self._reset_sync_state_preserving_exclusions()
         self.reload_cached_config()
@@ -1610,6 +1620,7 @@ class SyncEngine:
                 else:
                     dir_query = MatchQuery(SyncErrorEntry.direction, direction)
                     self._sync_errors_table.delete(AndQuery(path_query, dir_query))
+        self._sync_error_clear_seq += 1
 
     def clear_sync_errors_from_event(
         self, event: SyncEvent, direction: SyncDirection | None = None
@@ -1820,6 +1831,7 @@ class SyncEngine:
                 dbx_path_cased = osp.join(
                     known_cased_dirs[parent_lower], osp.basename(md.path_display)
                 )
+                self._case_conversion_cache.put(md.path_display, dbx_path_cased)
         if dbx_path_cased is None:
             dbx_path_cased = self.correct_case(md.path_display)
 
@@ -2103,11 +2115,13 @@ class SyncEngine:
                 MatchQuery(SyncErrorEntry.direction, SyncDirection.Up)
             )
             for entry in entries:
-                if self._is_mignore_path(
-                    entry.dbx_path, is_dir=isdir(entry.local_path)
-                ):
+                _, is_dir_local, perm_err = self._safe_path_status(entry.local_path)
+                if perm_err is not None:
+                    continue
+                if self._is_mignore_path(entry.dbx_path, is_dir=is_dir_local):
                     self._sync_errors_table.delete_primary_key(entry.error_key)
                     self._pending_uploads.discard(entry.dbx_path_lower)
+                    self._sync_error_clear_seq += 1
 
     # ==== Helper functions ============================================================
 
@@ -2605,32 +2619,130 @@ class SyncEngine:
                 "Timed out waiting %.1fs for active sync cycle to abort", timeout
             )
 
+    @staticmethod
+    def _safe_path_status(
+        local_path: str | bytes,
+    ) -> tuple[bool, bool, PermissionError | None]:
+        """
+        Inspects ``local_path`` without treating ``EACCES``/``EPERM`` as missing.
+
+        Returns ``(path_exists, path_is_dir, perm_err)``. On ``PermissionError``,
+        ``path_exists`` is ``True`` so callers never mistake inaccessible paths
+        for deletions.
+        """
+        try:
+            st = os.lstat(local_path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False, False, None
+        except PermissionError as err:
+            return True, False, err
+        return True, S_ISDIR(st.st_mode), None
+
     @property
     def upload_quota_paused(self) -> bool:
-        """Whether file content uploads are paused due to Dropbox storage quota."""
+        """Whether file uploads are currently constrained by Dropbox storage quota."""
         with self._quota_lock:
-            return self._upload_quota_paused
+            return self._quota_free_bytes is not None
 
-    def pause_uploads_for_quota(self, message: str | None = None) -> None:
-        """Pauses file content uploads after a remote Dropbox quota error."""
+    @property
+    def quota_free_bytes(self) -> int | None:
+        """Known remaining free bytes under quota constraint, or ``None`` if unconstrained."""
         with self._quota_lock:
-            first_pause = not self._upload_quota_paused
-            self._upload_quota_paused = True
+            return self._quota_free_bytes
+
+    def pause_uploads_for_quota(
+        self,
+        message: str | None = None,
+        *,
+        free_bytes: int | None = None,
+        failed_file_size: int | None = None,
+    ) -> None:
+        """
+        Records a Dropbox storage quota limit after an upload fails with
+        :exc:`InsufficientSpaceError`. Files whose size exceeds the limit are
+        blocked without network calls while smaller files that fit (and deletions)
+        may continue.
+        """
+        limit = 0 if free_bytes is None else max(0, free_bytes)
+        if failed_file_size is not None and failed_file_size > 0:
+            limit = min(limit, max(0, failed_file_size - 1))
+        with self._quota_lock:
+            first_pause = self._quota_free_bytes is None
+            self._quota_free_bytes = (
+                limit
+                if self._quota_free_bytes is None
+                else min(self._quota_free_bytes, limit)
+            )
             if message:
                 self._upload_quota_message = message
+            effective_limit = self._quota_free_bytes
         if first_pause:
-            self._logger.warning(
-                "Dropbox storage quota reached; pausing file uploads until space is "
-                "available (deletions continue)"
+            if effective_limit == 0:
+                self._logger.warning(
+                    "Dropbox storage quota reached; pausing file uploads until space "
+                    "is available (deletions continue)"
+                )
+            else:
+                self._logger.warning(
+                    "Dropbox storage quota reached (~%d bytes free); pausing uploads "
+                    "exceeding free space until more space is available",
+                    effective_limit,
+                )
+
+    def update_quota_free_bytes(self, free_bytes: int | None) -> None:
+        """Updates the known remaining free bytes under quota constraint."""
+        with self._quota_lock:
+            was_paused = self._quota_free_bytes is not None
+            self._quota_free_bytes = (
+                None if free_bytes is None else max(0, free_bytes)
             )
+        if was_paused and free_bytes is None:
+            self._logger.info("Dropbox storage space available; resuming file uploads")
 
     def clear_upload_quota_pause(self) -> None:
-        """Resumes file content uploads after Dropbox storage quota recovers."""
-        with self._quota_lock:
-            was_paused = self._upload_quota_paused
-            self._upload_quota_paused = False
-        if was_paused:
-            self._logger.info("Dropbox storage space available; resuming file uploads")
+        """Resumes unrestricted file uploads after Dropbox storage quota recovers."""
+        self.update_quota_free_bytes(None)
+
+    def _file_exceeds_quota_limit(self, local_path: str) -> tuple[bool, int | None]:
+        """Returns ``(exceeds_limit, file_size)`` against the active quota cap."""
+        limit = self.quota_free_bytes
+        if limit is None:
+            return False, None
+        try:
+            st = os.lstat(local_path)
+        except OSError:
+            return limit == 0, None
+        size = st.st_size
+        return (limit == 0 or size > limit), size
+
+    def _handle_quota_upload_error(
+        self, event: SyncEvent, err: InsufficientSpaceError
+    ) -> None:
+        """Updates the per-size quota gate after a remote ``InsufficientSpaceError``."""
+        try:
+            failed_size: int | None = os.lstat(event.local_path).st_size
+        except OSError:
+            failed_size = None
+
+        current_limit = self.quota_free_bytes
+        reported_free: int | None = current_limit
+        # Only query Dropbox space usage when entering quota-constrained mode (or if
+        # a file smaller than the cached estimate failed), avoiding redundant API
+        # calls across concurrent worker threads.
+        if current_limit is None or (
+            failed_size is not None and failed_size <= current_limit
+        ):
+            try:
+                usage = self.client.get_space_usage()
+                reported_free = available_quota_bytes(usage)
+            except (DropboxConnectionError, DropboxServerError, MaestralApiError):
+                reported_free = 0
+
+        self.pause_uploads_for_quota(
+            err.message,
+            free_bytes=reported_free,
+            failed_file_size=failed_size,
+        )
 
     @property
     def last_full_local_scan_mono(self) -> float:
@@ -2706,21 +2818,28 @@ class SyncEngine:
         else:
             dbx_path_from_lower = None
 
+        entry = SyncErrorEntry(
+            dbx_path=err.dbx_path,
+            dbx_path_lower=dbx_path_lower,
+            dbx_path_from=err.dbx_path_from,
+            dbx_path_from_lower=dbx_path_from_lower,
+            local_path=err.local_path,
+            local_path_from=err.local_path_from,
+            direction=direction,
+            title=err.title,
+            message=err.message,
+            type=err.__class__.__name__,
+        )
         with self._database_access():
-            self._sync_errors_table.update(
-                SyncErrorEntry(
-                    dbx_path=err.dbx_path,
-                    dbx_path_lower=dbx_path_lower,
-                    dbx_path_from=err.dbx_path_from,
-                    dbx_path_from_lower=dbx_path_from_lower,
-                    local_path=err.local_path,
-                    local_path_from=err.local_path_from,
-                    direction=direction,
-                    title=err.title,
-                    message=err.message,
-                    type=err.__class__.__name__,
-                )
-            )
+            existing = self._sync_errors_table.get(entry.error_key)
+            self._sync_errors_table.update(entry)
+            is_new_error = existing is None or existing.type != entry.type
+
+        if is_new_error:
+            if direction is SyncDirection.Up:
+                self._upload_error_seq += 1
+            else:
+                self._download_error_seq += 1
 
     @contextmanager
     def _database_access(self, raise_error: bool = True) -> Iterator[None]:
@@ -2806,6 +2925,7 @@ class SyncEngine:
             return []
 
         mignore_dbx_path = f"/{MIGNORE_FILE}"
+        self._mignore_reloaded_for_batch = False
         for fs_event in fs_events:
             to_path = os.fsdecode(
                 fs_event.dest_path if is_moved(fs_event) else fs_event.src_path
@@ -2815,6 +2935,7 @@ class SyncEngine:
                     self._logger.info("Reloading %s rules", MIGNORE_FILE)
                     self.load_mignore_file()
                     self._prune_mignored_upload_errors()
+                    self._mignore_reloaded_for_batch = True
                     break
             except ValueError:
                 continue
@@ -2925,8 +3046,15 @@ class SyncEngine:
             # that are now readable and already indexed.
             for upload_err in prior_upload_errors:
                 local_path = upload_err.local_path
-                still_exists = bool(local_path and exists(local_path))
-                is_dir_local = bool(local_path and isdir(local_path))
+                if local_path:
+                    still_exists, is_dir_local, perm_err = self._safe_path_status(
+                        local_path
+                    )
+                else:
+                    still_exists, is_dir_local, perm_err = False, False, None
+                if perm_err is not None:
+                    # Path sits under an unreadable directory; preserve error cleanly.
+                    continue
                 is_ignored_now = (
                     self.is_excluded_by_user(upload_err.dbx_path_lower)
                     or (bool(local_path) and self.is_excluded(local_path))
@@ -3235,10 +3363,17 @@ class SyncEngine:
                 continue
             local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
             is_mignore = self._is_mignore_path(entry.dbx_path_cased, entry.is_directory)
-            exists_or_unicode_equiv = (
-                self._exists_with_given_casing(local_path_indexed)
-                or normalize_unicode(local_path_indexed) in observed_unicode_norm
-            )
+            try:
+                exists_or_unicode_equiv = (
+                    self._exists_with_given_casing(local_path_indexed)
+                    or normalize_unicode(local_path_indexed) in observed_unicode_norm
+                )
+            except PermissionError as err:
+                # Never treat an inaccessible path as deleted on Dropbox.
+                self._record_unreadable_walk_path(
+                    local_path_indexed, err, unreadable_dirs_lower
+                )
+                continue
 
             if is_mignore or not exists_or_unicode_equiv:
                 if entry.is_directory:
@@ -3452,9 +3587,14 @@ class SyncEngine:
         if len(sync_events) == 0:
             return results
 
-        # Auto-reload .mignore rules live when .mignore itself changes locally.
+        # Auto-reload .mignore rules live when .mignore itself changes locally
+        # (skip if _filter_fs_events_before_hashing already reloaded for this batch).
+        already_reloaded = self._mignore_reloaded_for_batch
+        self._mignore_reloaded_for_batch = False
         mignore_dbx_path = f"/{MIGNORE_FILE}"
-        if any(e.dbx_path_lower == mignore_dbx_path for e in sync_events):
+        if not already_reloaded and any(
+            e.dbx_path_lower == mignore_dbx_path for e in sync_events
+        ):
             self._logger.info("Reloading %s rules", MIGNORE_FILE)
             self.load_mignore_file()
             self._prune_mignored_upload_errors()
@@ -4017,9 +4157,18 @@ class SyncEngine:
                 and event.is_file
                 and (event.is_added or event.is_changed)
             ):
-                self.pause_uploads_for_quota(err.message)
+                self._handle_quota_upload_error(event, err)
             self._handle_sync_error(err, direction=SyncDirection.Up)
             event.status = SyncStatus.Failed
+        except OSError as err:
+            maestral_err = os_to_maestral_error(
+                err, dbx_path=event.dbx_path, local_path=event.local_path
+            )
+            if isinstance(maestral_err, SyncError):
+                self._handle_sync_error(maestral_err, direction=SyncDirection.Up)
+                event.status = SyncStatus.Failed
+            else:
+                raise maestral_err from err
         else:
             upload_deferred = bool(
                 getattr(self._thread_cancel, "upload_deferred", False)
@@ -4466,14 +4615,32 @@ class SyncEngine:
             return SyncStatus.Conflict
 
         if self.upload_quota_paused:
-            with self._quota_lock:
-                quota_msg = self._upload_quota_message
-            raise InsufficientSpaceError(
-                "Could not upload file",
-                quota_msg,
-                dbx_path=event.dbx_path,
-                local_path=event.local_path,
-            )
+            # Skip touched-but-unchanged files using local index comparison only
+            # (zero network calls) so quota throttling never records false errors or
+            # triggers later conflict copies.
+            indexed = self.get_index_entry(event.dbx_path_lower)
+            if indexed is not None and not indexed.is_directory:
+                if exists(event.local_path):
+                    fresh_hash = self.get_local_hash(
+                        event.local_path, ignore_cache=True
+                    )
+                    fresh_symlink = get_symlink_target(event.local_path)
+                    if (
+                        fresh_hash is not None
+                        and fresh_hash == indexed.content_hash
+                        and fresh_symlink == indexed.symlink_target
+                    ):
+                        return SyncStatus.Skipped
+            exceeds_quota, _ = self._file_exceeds_quota_limit(event.local_path)
+            if exceeds_quota:
+                with self._quota_lock:
+                    quota_msg = self._upload_quota_message
+                raise InsufficientSpaceError(
+                    "Could not upload file",
+                    quota_msg,
+                    dbx_path=event.dbx_path,
+                    local_path=event.local_path,
+                )
 
         self._wait_for_creation(
             event.local_path, cancel_event=self._active_cancel_event()
@@ -4537,6 +4704,10 @@ class SyncEngine:
                 self._logger.debug('Uploaded modified "%s" to Dropbox', event.dbx_path)
 
         self.update_index_from_dbx_metadata(md_new)
+
+        with self._quota_lock:
+            if self._quota_free_bytes is not None and md_new.size > 0:
+                self._quota_free_bytes = max(0, self._quota_free_bytes - md_new.size)
 
         return status
 
@@ -6892,13 +7063,15 @@ class SyncEngine:
 
             self._logger.debug('Renamed "%s" to "%s"', local_path_old, event.local_path)
 
-    def queue_upload_error_retries(self) -> int:
+    def queue_upload_error_retries(self, *, include_quota_errors: bool = True) -> int:
         """
         Queues local rescans for stored upload errors so transient failures (such as
         server errors, quota recovery, or resolved directory permissions) recover
         without waiting for a disconnect or restart. Prunes errors for items that
         no longer exist (and are not indexed) or are now excluded/mignored.
 
+        :param include_quota_errors: Whether to consider ``InsufficientSpaceError``
+            entries (entries still larger than ``quota_free_bytes`` are always skipped).
         :returns: Number of stored upload errors queued for retry.
         """
         errors = self.upload_errors
@@ -6907,9 +7080,18 @@ class SyncEngine:
 
         retried = 0
         for err in errors:
+            if err.type == "InsufficientSpaceError" and not include_quota_errors:
+                continue
             local_path = err.local_path or self.to_local_path_from_cased(err.dbx_path)
-            still_exists = bool(local_path and exists(local_path))
-            is_dir_local = bool(local_path and isdir(local_path))
+            if local_path:
+                still_exists, is_dir_local, perm_err = self._safe_path_status(
+                    local_path
+                )
+            else:
+                still_exists, is_dir_local, perm_err = False, False, None
+            if perm_err is not None:
+                # Inaccessible path under a private folder; keep error until readable.
+                continue
             is_ignored_now = (
                 self.is_excluded_by_user(err.dbx_path_lower)
                 or (bool(local_path) and self.is_excluded(local_path))
@@ -6922,6 +7104,11 @@ class SyncEngine:
                     err.dbx_path_lower, direction=SyncDirection.Up
                 )
                 continue
+
+            if err.type == "InsufficientSpaceError":
+                exceeds_quota, _ = self._file_exceeds_quota_limit(local_path)
+                if exceeds_quota:
+                    continue
 
             self.rescan(local_path)
             retried += 1
@@ -6938,10 +7125,15 @@ class SyncEngine:
         """
         self._logger.debug('Rescanning "%s"', local_path)
 
-        if isfile(local_path):
+        path_exists, path_is_dir, perm_err = self._safe_path_status(local_path)
+        if perm_err is not None:
+            self._record_unreadable_walk_path(os.fsdecode(local_path), perm_err, set())
+            return
+
+        if path_exists and not path_is_dir:
             self.fs_events.queue_event(FileModifiedEvent(local_path))
 
-        elif isdir(local_path):
+        elif path_is_dir:
             unreadable_dirs_lower: set[str] = set()
             readable_dirs_lower: set[str] = set()
             child_events: list[FileSystemEvent] = []
@@ -6999,13 +7191,16 @@ class SyncEngine:
                 ):
                     continue
                 child_path = self.to_local_path_from_cased(entry.dbx_path_cased)
-                if not exists(child_path):
+                child_exists, _, child_perm_err = self._safe_path_status(child_path)
+                if child_perm_err is not None:
+                    continue
+                if not child_exists:
                     if entry.is_directory:
                         self.fs_events.queue_event(DirDeletedEvent(child_path))
                     else:
                         self.fs_events.queue_event(FileDeletedEvent(child_path))
 
-        elif not exists(local_path):
+        elif not path_exists:
             dbx_path_lower = self.to_dbx_path_lower(local_path)
             local_entry = self.get_index_entry(dbx_path_lower)
 
@@ -7065,6 +7260,20 @@ class SyncEngine:
 # ======================================================================================
 # Helper functions
 # ======================================================================================
+
+
+def available_quota_bytes(usage: PersonalSpaceUsage) -> int | None:
+    """
+    Returns remaining free bytes available for uploads according to Dropbox space
+    usage (taking the tightest positive allocation across individual and team
+    storage), or ``None`` if storage is unlimited.
+    """
+    limits: list[int] = []
+    if usage.allocated > 0:
+        limits.append(max(0, usage.allocated - usage.used))
+    if usage.team_usage is not None and usage.team_usage.allocated > 0:
+        limits.append(max(0, usage.team_usage.allocated - usage.team_usage.used))
+    return min(limits) if limits else None
 
 
 def do_parallel(

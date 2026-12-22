@@ -490,12 +490,7 @@ def _walk(
         if not _is_root and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
             return
         if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
-            err_path = (
-                os.fsdecode(exc.filename)
-                if getattr(exc, "filename", None)
-                else root_str
-            )
-            on_error(err_path, exc)
+            on_error(root_str, exc)
             return
         raise
 
@@ -519,12 +514,7 @@ def _walk(
                 ):
                     return
                 if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
-                    err_path = (
-                        os.fsdecode(exc.filename)
-                        if getattr(exc, "filename", None)
-                        else root_str
-                    )
-                    on_error(err_path, exc)
+                    on_error(root_str, exc)
                     return
                 raise
 
@@ -537,13 +527,11 @@ def _walk(
                 if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
                     continue
                 if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
-                    err_path = (
-                        os.fsdecode(exc.filename)
-                        if getattr(exc, "filename", None)
-                        else os.fsdecode(entry.path)
-                    )
-                    on_error(err_path, exc)
-                    continue
+                    # On POSIX, lstat() fails with EACCES/EPERM when the parent
+                    # directory lacks search (+x) permission (e.g. mode 0o444).
+                    # Report the unreadable directory as a whole and stop descending.
+                    on_error(root_str, exc)
+                    return
                 raise
 
             yield path, stat

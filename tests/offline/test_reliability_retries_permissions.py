@@ -88,7 +88,7 @@ def test_upload_worker_periodically_retries_stored_upload_errors_while_busy(
             current_t[0] = cycle_times[cycles]
         return True
 
-    def fake_queue_retries() -> int:
+    def fake_queue_retries(*, include_quota_errors: bool = True) -> int:
         retried_at.append(current_t[0])
         return 1
 
@@ -315,3 +315,158 @@ def test_interrupted_included_folder_download_is_requeued(
 
     assert "/included_folder" in mgr.download_queue
     assert mgr.download_queue.has_pending()
+
+
+def test_new_transient_error_resets_backoff_behind_permanent_error(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """A permanent error backed off to 60 min must not delay a brand-new transient error."""
+    m.sync.dropbox_path = str(tmp_path)
+    f1 = tmp_path / "perm.txt"
+    f2 = tmp_path / "fresh.txt"
+    f1.write_text("a", encoding="utf-8")
+    f2.write_text("b", encoding="utf-8")
+
+    m.sync._handle_sync_error(
+        DropboxServerError("500", "perm", dbx_path="/perm.txt", local_path=str(f1)),
+        direction=SyncDirection.Up,
+    )
+
+    mgr = m.manager
+    now = 1000.0
+    next_at: float | None = None
+    backoff = _SYNC_ERROR_RETRY_INITIAL
+
+    with (
+        mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
+        mock.patch.object(m.sync, "queue_upload_error_retries"),
+    ):
+        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        for _ in range(7):
+            assert next_at is not None
+            now = next_at
+            next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        assert backoff == _SYNC_ERROR_RETRY_MAX
+
+        # Brand-new transient error arrives -> resets retry timer to 60s!
+        m.sync._handle_sync_error(
+            DropboxServerError("503", "fresh", dbx_path="/fresh.txt", local_path=str(f2)),
+            direction=SyncDirection.Up,
+        )
+        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        assert backoff == _SYNC_ERROR_RETRY_INITIAL
+        assert next_at == now + _SYNC_ERROR_RETRY_INITIAL
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod permissions")
+def test_permission_error_below_private_dir_and_r_only_dir_and_live_upload(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Blocker 2: PermissionError never stops sync across private subdirs, 0o444 r--
+    dirs, stored error retry/pruning, or live _create_remote_entry uploads."""
+    from maestral.models import ChangeType, SyncEvent, SyncStatus
+
+    m.sync.dropbox_path = str(tmp_path)
+
+    # 1. Stored error sitting below a now-private (0o000) directory.
+    priv = tmp_path / "priv"
+    priv.mkdir()
+    child = priv / "nested.txt"
+    child.write_text("secret", encoding="utf-8")
+    _seed_indexed_folder(m, "/priv")
+    _seed_indexed_file(m, "/priv/nested.txt")
+    m.sync._handle_sync_error(
+        DropboxServerError("503", "err", dbx_path="/priv/nested.txt", local_path=str(child)),
+        direction=SyncDirection.Up,
+    )
+
+    # 2. Listable-but-unsearchable (0o444, r--) directory with two indexed siblings.
+    r_only = tmp_path / "ronly"
+    r_only.mkdir()
+    (r_only / "a.txt").write_text("aaa", encoding="utf-8")
+    (r_only / "b.txt").write_text("bbb", encoding="utf-8")
+    _seed_indexed_folder(m, "/ronly")
+    _seed_indexed_file(m, "/ronly/a.txt")
+    _seed_indexed_file(m, "/ronly/b.txt")
+
+    os.chmod(priv, 0o000)
+    os.chmod(r_only, 0o444)
+    try:
+        # Retry timer must not crash on /priv/nested.txt and must preserve the error.
+        assert m.sync.queue_upload_error_retries() == 0
+        assert any(e.dbx_path_lower == "/priv/nested.txt" for e in m.sync.upload_errors)
+
+        # Startup/inactive scan must survive both 0o000 and 0o444 dirs, mark /ronly as
+        # unreadable as a whole, and emit ZERO remote deletion events for their children.
+        unreadable: set[str] = set()
+        events, _ = m.sync._get_local_changes_while_inactive(
+            unreadable_dirs_lower=unreadable
+        )
+        assert "/priv" in unreadable
+        assert "/ronly" in unreadable
+        deleted = [e.src_path for e in events if e.event_type == "deleted"]
+        assert not any("/priv" in str(p) or "/ronly" in str(p) for p in deleted)
+
+        # Full upload_local_changes_while_inactive pruning must not crash on /priv/nested.txt.
+        with mock.patch.object(m.sync, "apply_local_changes"):
+            m.sync.upload_local_changes_while_inactive()
+        assert any(e.dbx_path_lower == "/priv/nested.txt" for e in m.sync.upload_errors)
+
+        # Direct rescan of an inaccessible path records permission error without crashing.
+        m.sync.rescan(str(child))
+        m.sync.rescan(str(r_only))
+
+        # Live _create_remote_entry hitting PermissionError (both on an unindexed
+        # path during exists()/normalization check and on an indexed path during
+        # upload) records SyncError cleanly instead of killing the upload worker.
+        unindexed_child = priv / "new_unindexed.txt"
+        live_ev_unindexed = SyncEvent(
+            direction=SyncDirection.Up,
+            item_type=ItemType.File,
+            change_type=ChangeType.Added,
+            status=SyncStatus.Queued,
+            dbx_path="/priv/new_unindexed.txt",
+            dbx_path_lower="/priv/new_unindexed.txt",
+            local_path=str(unindexed_child),
+            size=6,
+            completed=0,
+            sync_time=0.0,
+        )
+        res_unindexed = m.sync._create_remote_entry(live_ev_unindexed)
+        assert res_unindexed.status is SyncStatus.Failed
+        assert any(
+            e.dbx_path_lower == "/priv/new_unindexed.txt"
+            and e.type == "InsufficientPermissionsError"
+            for e in m.sync.upload_errors
+        )
+
+        live_ev = SyncEvent(
+            direction=SyncDirection.Up,
+            item_type=ItemType.File,
+            change_type=ChangeType.Added,
+            status=SyncStatus.Queued,
+            dbx_path="/priv/nested.txt",
+            dbx_path_lower="/priv/nested.txt",
+            local_path=str(child),
+            size=6,
+            completed=0,
+            sync_time=0.0,
+        )
+        with (
+            mock.patch.object(m.client, "get_metadata", return_value=None),
+            mock.patch.object(
+                m.client,
+                "upload",
+                side_effect=PermissionError(13, "Permission denied", str(child)),
+            ),
+        ):
+            res = m.sync._create_remote_entry(live_ev)
+        assert res.status is SyncStatus.Failed
+        assert any(
+            e.dbx_path_lower == "/priv/nested.txt"
+            and e.type == "InsufficientPermissionsError"
+            for e in m.sync.upload_errors
+        )
+    finally:
+        os.chmod(priv, 0o700)
+        os.chmod(r_only, 0o700)

@@ -183,8 +183,24 @@ def test_connection_monitor_slows_to_60s_while_healthy_and_10s_when_disconnected
 
     with (
         mock.patch("maestral.manager.check_connection", side_effect=lambda _: next(checks)),
-        mock.patch.object(mgr._connection_helper_stop, "wait", side_effect=fake_wait),
+        mock.patch.object(mgr._connection_helper_wake, "wait", side_effect=fake_wait),
     ):
         mgr.connection_monitor()
 
     assert waits == [60, 10]
+
+
+def test_disconnect_wakes_connection_monitor_immediately_from_60s_wait(
+    m: Maestral,
+) -> None:
+    """Blocker 3: _stop_internal(set_autostart=True) wakes connection_monitor immediately."""
+    mgr = m.manager
+    mgr.running.set()
+    mgr.connected = True
+    mgr._connection_helper_wake.clear()
+
+    mgr._stop_internal(set_autostart=True, log_paused=False, always_cancel=False)
+
+    assert mgr._connection_helper_wake.is_set()
+    assert mgr.autostart.is_set()
+    assert not mgr.running.is_set()

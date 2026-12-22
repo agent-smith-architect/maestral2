@@ -325,6 +325,14 @@ def test_explicit_sync_status_prevents_idle_flicker_while_sibling_worker_active(
         assert m.status == maestral.main.IDLE
         assert m.get_status_summary()["idle"] is True
 
+        # A stray INFO/WARNING message (e.g. Dropbox wait) must NOT stick status
+        # when startup completed and no worker or transfer is active.
+        m.manager.startup_completed.set()
+        m._logger.info("Dropbox requested a 1-second wait")
+        assert m.status == maestral.main.IDLE
+        assert m.get_status_summary()["idle"] is True
+        assert m.get_status_summary()["status"] == maestral.main.IDLE
+
 
 def test_pausing_status_while_sync_busy_does_not_report_syncing(
     m: Maestral, tmp_path: Path

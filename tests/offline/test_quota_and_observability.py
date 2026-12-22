@@ -107,14 +107,19 @@ def test_quota_gate_pauses_uploads_allows_deletions_and_recovers_via_probe(
     )
     delete_mock = mock.Mock()
 
+    full_usage = PersonalSpaceUsage(used=1000, allocated=1000, team_usage=None)
+    free_usage = PersonalSpaceUsage(used=500, allocated=1000, team_usage=None)
+
     with (
         mock.patch.object(m.client, "get_metadata", get_md_mock),
         mock.patch.object(m.client, "upload", upload_mock),
         mock.patch.object(m.client, "remove", delete_mock),
+        mock.patch.object(m.client, "get_space_usage", return_value=full_usage),
     ):
         r1 = m.sync._create_remote_entry(ev1)
         assert r1.status is SyncStatus.Failed
         assert m.sync.upload_quota_paused is True
+        assert m.sync.quota_free_bytes == 0
         assert upload_mock.call_count == 1
         assert get_md_mock.call_count == 1
 
@@ -135,20 +140,18 @@ def test_quota_gate_pauses_uploads_allows_deletions_and_recovers_via_probe(
     now = 100.0
     next_at: float | None = None
     backoff = _SYNC_ERROR_RETRY_INITIAL
-    full_usage = PersonalSpaceUsage(used=1000, allocated=1000, team_usage=None)
-    free_usage = PersonalSpaceUsage(used=500, allocated=1000, team_usage=None)
 
     with (
         mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
         mock.patch.object(m.client, "get_space_usage", return_value=full_usage) as probe,
         mock.patch.object(m.sync, "queue_upload_error_retries") as retry_spy,
     ):
-        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
         assert next_at == 160.0
         assert probe.call_count == 0
 
         now = 160.0
-        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
         assert probe.call_count == 1
         assert m.sync.upload_quota_paused is True
         assert retry_spy.call_count == 0
@@ -161,10 +164,137 @@ def test_quota_gate_pauses_uploads_allows_deletions_and_recovers_via_probe(
         mock.patch.object(m.client, "get_space_usage", return_value=free_usage) as probe,
         mock.patch.object(m.sync, "queue_upload_error_retries") as retry_spy,
     ):
-        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
         assert probe.call_count == 1
         assert m.sync.upload_quota_paused is False
-        retry_spy.assert_called_once_with()
+        retry_spy.assert_called_once_with(include_quota_errors=True)
+        assert backoff == _SYNC_ERROR_RETRY_INITIAL
+
+
+def test_quota_gate_oversized_file_allows_small_files_skips_unchanged_and_no_reupload_loop(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Blocker 1: with partial free space remaining (e.g. 200B free), an oversized
+    1000B file never loops re-uploading, small files still upload, and touched
+    unchanged files are skipped locally without false quota errors."""
+    from datetime import datetime, timezone
+
+    m.sync.dropbox_path = str(tmp_path)
+    big_ev = _file_upload_event(tmp_path, "/big.bin", "X" * 1000)
+    small_ev = _file_upload_event(tmp_path, "/small.txt", "S" * 50)
+    unchanged_ev = _file_upload_event(tmp_path, "/same.bin", "U" * 1000)
+    unchanged_hash = m.sync.get_local_hash(unchanged_ev.local_path, ignore_cache=True)
+    with m.sync._database_access():
+        m.sync._index_table.update(
+            IndexEntry(
+                dbx_path_cased="/same.bin",
+                dbx_path_lower="/same.bin",
+                dbx_id="id:same",
+                item_type=ItemType.File,
+                rev="0123456789abcdef",
+                content_hash=unchanged_hash,
+                last_sync=1.0,
+            )
+        )
+
+    partial_usage = PersonalSpaceUsage(used=800, allocated=1000, team_usage=None)  # 200B free
+    enough_usage = PersonalSpaceUsage(used=200, allocated=2000, team_usage=None)  # 1800B free
+
+    small_md = FileMetadata(
+        name="small.txt",
+        path_lower="/small.txt",
+        path_display="/small.txt",
+        id="id:small",
+        client_modified=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        server_modified=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        rev="0123456789abcde0",
+        size=50,
+        content_hash=m.sync.get_local_hash(small_ev.local_path, ignore_cache=True),
+        is_downloadable=True,
+        symlink_target=None,
+        shared=False,
+        modified_by=None,
+    )
+
+    def fake_upload(local_path: str, dbx_path: str, **_kw):
+        if dbx_path == "/big.bin":
+            raise InsufficientSpaceError(
+                "Could not upload file",
+                "Not enough space",
+                dbx_path=dbx_path,
+                local_path=local_path,
+            )
+        return small_md
+
+    upload_mock = mock.Mock(side_effect=fake_upload)
+    get_md_mock = mock.Mock(return_value=None)
+
+    with (
+        mock.patch.object(m.client, "get_metadata", get_md_mock),
+        mock.patch.object(m.client, "upload", upload_mock),
+        mock.patch.object(m.client, "get_space_usage", return_value=partial_usage),
+    ):
+        # 1. Oversized file fails once and records ~200B free space.
+        r_big = m.sync._create_remote_entry(big_ev)
+        assert r_big.status is SyncStatus.Failed
+        assert m.sync.upload_quota_paused is True
+        assert m.sync.quota_free_bytes == 200
+
+        # 2. Small file that fits (50B <= 200B) uploads normally!
+        r_small = m.sync._create_remote_entry(small_ev)
+        assert r_small.status is SyncStatus.Done
+        assert m.sync.quota_free_bytes == 150  # conservatively decremented
+
+        # 3. Touched unchanged 1000B file skips locally with ZERO network calls & NO error!
+        calls_before = (upload_mock.call_count, get_md_mock.call_count)
+        r_same = m.sync._create_remote_entry(unchanged_ev)
+        assert r_same.status is SyncStatus.Skipped
+        assert (upload_mock.call_count, get_md_mock.call_count) == calls_before
+        assert {e.dbx_path_lower for e in m.sync.upload_errors} == {"/big.bin"}
+
+    # 4. Over 6+ simulated hours with 200B free, quota probe NEVER retries /big.bin
+    #    and backoff advances smoothly to 3600s!
+    mgr = m.manager
+    now = 0.0
+    next_at: float | None = None
+    backoff = _SYNC_ERROR_RETRY_INITIAL
+    queued_retries = 0
+
+    def spy_rescan(_path: str) -> None:
+        nonlocal queued_retries
+        queued_retries += 1
+
+    with (
+        mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
+        mock.patch.object(m.client, "get_space_usage", return_value=partial_usage),
+        mock.patch.object(m.sync, "rescan", side_effect=spy_rescan),
+    ):
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+        for _ in range(11):
+            assert next_at is not None
+            now = next_at
+            next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+        assert now > 6 * 3600
+        assert queued_retries == 0
+        assert backoff == 3600.0
+        assert m.sync.upload_quota_paused is True
+
+        # General non-quota error retry also does NOT re-queue /big.bin.
+        assert m.sync.queue_upload_error_retries(include_quota_errors=False) == 0
+        assert queued_retries == 0
+
+    # 5. Once >=1000B is free, probe lifts gate and queues /big.bin once.
+    assert next_at is not None
+    now = next_at
+    with (
+        mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
+        mock.patch.object(m.client, "get_space_usage", return_value=enough_usage),
+        mock.patch.object(m.sync, "rescan", side_effect=spy_rescan),
+    ):
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+        assert m.sync.upload_quota_paused is False
+        assert queued_retries == 1
+        assert next_at is None
         assert backoff == _SYNC_ERROR_RETRY_INITIAL
 
 

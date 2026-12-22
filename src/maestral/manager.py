@@ -49,7 +49,7 @@ from .fsevents import Observer, ObserverType
 from .logging import scoped_logger
 from .models import SyncDirection
 from .notify import MaestralDesktopNotifier
-from .sync import SyncEngine
+from .sync import SyncEngine, available_quota_bytes
 from .utils import removeprefix
 from .utils.appdirs import get_data_path
 from .utils.integration import check_connection, get_inotify_limits
@@ -164,14 +164,6 @@ class SyncStatusTracker:
         with self._lock:
             return bool(self._active)
 
-    def active_workers(self) -> frozenset[str]:
-        with self._lock:
-            return frozenset(self._active)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._active.clear()
-
 
 class SyncManager:
     """Class to manage sync threads
@@ -209,6 +201,10 @@ class SyncManager:
         self._cancel_event = Event()
         self._worker_threads: list[Thread] = []
         self.sync_status = SyncStatusTracker()
+        self._upload_retry_seen_seq = -1
+        self._upload_retry_seen_clear_seq = -1
+        self._download_retry_seen_seq = -1
+        self._download_retry_seen_clear_seq = -1
 
         self.download_queue = PersistentQueue(self._state, "sync", "pending_downloads")
 
@@ -218,6 +214,7 @@ class SyncManager:
         self.connected = False
         self._connection_helper_running = True
         self._connection_helper_stop = Event()
+        self._connection_helper_wake = Event()
         self.connection_helper = Thread(
             target=self.connection_monitor,
             name="maestral-connection-helper",
@@ -544,6 +541,7 @@ class SyncManager:
             if close_connection_helper:
                 self._connection_helper_running = False
                 self._connection_helper_stop.set()
+                self._connection_helper_wake.set()
             elif self.running.is_set():
                 self._logger.info("Shutting down threads...")
 
@@ -573,6 +571,9 @@ class SyncManager:
             old_preflight.set()
             if set_autostart:
                 self.autostart.set()
+                # Wake connection_monitor immediately from its healthy 60s wait so
+                # reconnect attempts resume on the fast 10s interval after a disconnect.
+                self._connection_helper_wake.set()
             else:
                 self.autostart.clear()
             workers = list(self._worker_threads)
@@ -1437,7 +1438,8 @@ class SyncManager:
                 and self.connection_check_interval >= 10
                 else self.connection_check_interval
             )
-            self._connection_helper_stop.wait(wait_interval)
+            if self._connection_helper_wake.wait(wait_interval):
+                self._connection_helper_wake.clear()
 
     def download_worker(
         self,
@@ -1501,49 +1503,149 @@ class SyncManager:
 
     @staticmethod
     def _has_available_quota(usage: PersonalSpaceUsage) -> bool:
-        if usage.team_usage is not None and usage.team_usage.allocated > 0:
-            if usage.team_usage.used >= usage.team_usage.allocated:
-                return False
-        if usage.allocated > 0:
-            return usage.used < usage.allocated
-        return True
+        avail = available_quota_bytes(usage)
+        return avail is None or avail > 0
 
-    def _refresh_space_usage(self) -> PersonalSpaceUsage | None:
+    def _refresh_space_usage(
+        self, *, update_quota_gate: bool = True
+    ) -> PersonalSpaceUsage | None:
         """Refreshes cached quota display without aborting sync on transient errors."""
         try:
             usage = self.sync.client.get_space_usage()
         except (DropboxConnectionError, DropboxServerError) as err:
             self._logger.debug("Could not refresh space usage: %s", err)
             return None
-        if self.sync.upload_quota_paused and self._has_available_quota(usage):
-            self.sync.clear_upload_quota_pause()
+        if update_quota_gate and self.sync.upload_quota_paused:
+            avail = available_quota_bytes(usage)
+            if avail is None:
+                self.sync.clear_upload_quota_pause()
+            else:
+                # Never lift the gate blindly when an oversized file still cannot fit;
+                # only widen the free-byte cap so small uploads can proceed.
+                quota_errors = [
+                    e
+                    for e in self.sync.upload_errors
+                    if e.type == "InsufficientSpaceError"
+                ]
+                if not quota_errors:
+                    if avail > 0:
+                        self.sync.clear_upload_quota_pause()
+                else:
+                    all_fit = True
+                    for q_err in quota_errors:
+                        lp = q_err.local_path or self.sync.to_local_path_from_cased(
+                            q_err.dbx_path
+                        )
+                        try:
+                            if os.lstat(lp).st_size > avail:
+                                all_fit = False
+                                break
+                        except OSError:
+                            continue
+                    if all_fit and avail > 0:
+                        self.sync.clear_upload_quota_pause()
+                    else:
+                        self.sync.update_quota_free_bytes(avail)
         return usage
+
+    def _maybe_probe_quota_recovery(
+        self, next_probe_at: float | None, backoff: float
+    ) -> tuple[float | None, float]:
+        """
+        Dedicated exponential-backoff quota probe. Only retries quota-blocked files
+        that actually fit within currently available free space so an oversized file
+        with partial free space remaining never loops re-uploading.
+        """
+        if not self.sync.upload_quota_paused:
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        now = time.monotonic()
+        if next_probe_at is None:
+            return now + backoff, backoff
+        if now < next_probe_at:
+            return next_probe_at, backoff
+
+        usage = self._refresh_space_usage(update_quota_gate=False)
+        if usage is None:
+            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            return now + next_backoff, next_backoff
+
+        avail = available_quota_bytes(usage)
+        quota_errors = [
+            e for e in self.sync.upload_errors if e.type == "InsufficientSpaceError"
+        ]
+
+        if not quota_errors:
+            if avail is None or avail > 0:
+                self.sync.clear_upload_quota_pause()
+                return None, _SYNC_ERROR_RETRY_INITIAL
+            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            return now + next_backoff, next_backoff
+
+        if avail is None:
+            self.sync.clear_upload_quota_pause()
+            self.sync.queue_upload_error_retries(include_quota_errors=True)
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        fitting = 0
+        still_too_large = 0
+        for err in quota_errors:
+            lp = err.local_path or self.sync.to_local_path_from_cased(err.dbx_path)
+            exists_flag, _, perm_err = self.sync._safe_path_status(lp)
+            if perm_err is not None or not exists_flag:
+                continue
+            try:
+                fsize = os.lstat(lp).st_size
+            except OSError:
+                continue
+            if avail > 0 and fsize <= avail:
+                fitting += 1
+            else:
+                still_too_large += 1
+
+        if avail > 0 and still_too_large == 0:
+            self.sync.clear_upload_quota_pause()
+            self.sync.queue_upload_error_retries(include_quota_errors=True)
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        # Keep quota limit active for oversized files, while updating free_bytes so
+        # smaller files that fit can proceed (or be retried once if newly fitting).
+        self.sync.update_quota_free_bytes(avail)
+        if fitting > 0:
+            self.sync.queue_upload_error_retries(include_quota_errors=True)
+
+        next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+        return now + next_backoff, next_backoff
 
     def _maybe_retry_upload_errors(
         self, next_retry_at: float | None, backoff: float
     ) -> tuple[float | None, float]:
-        if self.sync.upload_quota_paused:
-            now = time.monotonic()
-            if next_retry_at is None:
-                return now + backoff, backoff
-            if now >= next_retry_at:
-                usage = self._refresh_space_usage()
-                if usage is not None and not self.sync.upload_quota_paused:
-                    self.sync.queue_upload_error_retries()
-                    return now + _SYNC_ERROR_RETRY_INITIAL, _SYNC_ERROR_RETRY_INITIAL
-                next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
-                return now + next_backoff, next_backoff
-            return next_retry_at, backoff
-
-        if not self.sync.upload_errors:
-            return None, _SYNC_ERROR_RETRY_INITIAL
+        new_seq = self.sync._upload_error_seq
+        clear_seq = self.sync._sync_error_clear_seq
+        new_error_arrived = new_seq != self._upload_retry_seen_seq
+        errors_cleared = clear_seq != self._upload_retry_seen_clear_seq
 
         now = time.monotonic()
-        if next_retry_at is None:
-            return now + backoff, backoff
+        if not new_error_arrived and not errors_cleared:
+            if next_retry_at is None or now < next_retry_at:
+                return next_retry_at, backoff
+
+        self._upload_retry_seen_seq = new_seq
+        self._upload_retry_seen_clear_seq = clear_seq
+
+        non_quota_errors = [
+            e for e in self.sync.upload_errors if e.type != "InsufficientSpaceError"
+        ]
+        if not non_quota_errors:
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        # Reset backoff when a brand-new upload error appears so a permanent error
+        # waiting at 60 min never delays newly failed transient uploads.
+        if new_error_arrived or next_retry_at is None:
+            return now + _SYNC_ERROR_RETRY_INITIAL, _SYNC_ERROR_RETRY_INITIAL
 
         if now >= next_retry_at:
-            self.sync.queue_upload_error_retries()
+            self.sync.queue_upload_error_retries(include_quota_errors=False)
             next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
             return now + next_backoff, next_backoff
 
@@ -1556,13 +1658,25 @@ class SyncManager:
         next_retry_at: float | None,
         backoff: float,
     ) -> tuple[float | None, float]:
+        new_seq = self.sync._download_error_seq
+        clear_seq = self.sync._sync_error_clear_seq
+        new_error_arrived = new_seq != self._download_retry_seen_seq
+        errors_cleared = clear_seq != self._download_retry_seen_clear_seq
+
+        now = time.monotonic()
+        if not new_error_arrived and not errors_cleared:
+            if next_retry_at is None or now < next_retry_at:
+                return next_retry_at, backoff
+
+        self._download_retry_seen_seq = new_seq
+        self._download_retry_seen_clear_seq = clear_seq
+
         download_errors = self.sync.download_errors
         if not download_errors:
             return None, _SYNC_ERROR_RETRY_INITIAL
 
-        now = time.monotonic()
-        if next_retry_at is None:
-            return now + backoff, backoff
+        if new_error_arrived or next_retry_at is None:
+            return now + _SYNC_ERROR_RETRY_INITIAL, _SYNC_ERROR_RETRY_INITIAL
 
         if now >= next_retry_at:
             for err in download_errors:
@@ -1603,6 +1717,8 @@ class SyncManager:
 
         retry_backoff = _SYNC_ERROR_RETRY_INITIAL
         next_retry_at: float | None = None
+        self._download_retry_seen_seq = -1
+        self._download_retry_seen_clear_seq = -1
 
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
@@ -1670,10 +1786,19 @@ class SyncManager:
 
         retry_backoff = _SYNC_ERROR_RETRY_INITIAL
         next_retry_at: float | None = None
+        quota_backoff = _SYNC_ERROR_RETRY_INITIAL
+        next_quota_probe_at: float | None = None
+        self._upload_retry_seen_seq = -1
+        self._upload_retry_seen_clear_seq = -1
 
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
                 with self._handle_sync_thread_errors(running, autostart, gen):
+                    next_quota_probe_at, quota_backoff = (
+                        self._maybe_probe_quota_recovery(
+                            next_quota_probe_at, quota_backoff
+                        )
+                    )
                     next_retry_at, retry_backoff = self._maybe_retry_upload_errors(
                         next_retry_at, retry_backoff
                     )
@@ -1690,7 +1815,8 @@ class SyncManager:
                     self.sync.ensure_dropbox_folder_present()
 
                     if has_changes:
-                        did_work = self.sync.upload_sync_cycle()
+                        with self.sync_status.active("upload"):
+                            did_work = self.sync.upload_sync_cycle()
                         if did_work and not self.sync_status.is_syncing:
                             self._logger.info(IDLE)
 
@@ -1872,6 +1998,7 @@ class SyncManager:
         try:
             self._connection_helper_running = False
             self._connection_helper_stop.set()
+            self._connection_helper_wake.set()
             self.stop()
         except Exception:
             pass

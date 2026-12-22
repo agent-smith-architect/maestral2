@@ -707,14 +707,23 @@ class Maestral:
         """
         Resolves the live status string when syncing is connected and unpaused,
         combining explicit worker activity with the latest progress message so one
-        finishing worker never masks another worker's active sync as IDLE.
+        finishing worker never masks another worker's active sync as IDLE and stray
+        INFO/WARNING messages never leave an idle daemon stuck looking busy.
         """
         last_msg = self._log_handler_info_cache.get_last_message() or IDLE
-        active = self.manager.sync_status.is_syncing or self.sync.activity.has_active()
+        active = (
+            self._moving_dropbox_dir
+            or self.manager._migration_active
+            or self.sync.busy()
+            or self.manager.sync_status.is_syncing
+            or self.sync.activity.has_active()
+        )
         if last_msg == PAUSED:
             return SYNCING
-        if active and last_msg == IDLE:
-            return SYNCING
+        if active:
+            return SYNCING if last_msg == IDLE else last_msg
+        if self.manager.running.is_set() and self.manager.startup_completed.is_set():
+            return IDLE
         return last_msg
 
     @property
