@@ -1,3 +1,11 @@
+## v2.4.1
+
+* Maestral checks again before deleting a Dropbox item if a tracked file or
+  folder reappears locally, even when a new `.mignore` rule matches it.
+  Restarting, resuming or automatically reconnecting still applies ignore
+  rules to tracked items, removing matching copies from Dropbox while
+  keeping them locally.
+
 ## v2.4.0
 
 * Failed transfers retry automatically, with longer waits after repeated
