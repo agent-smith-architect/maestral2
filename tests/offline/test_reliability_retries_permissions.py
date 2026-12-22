@@ -628,40 +628,86 @@ def test_get_remote_item_handles_empty_folder_creation_and_deleted_folder_retry(
     assert m.sync.get_index_entry("/gonedir") is None
     assert not any(e.dbx_path_lower == "/gonedir" for e in m.sync.download_errors)
 
+    # 3. Resolved folder conflict (local file moved to conflict copy, remote folder
+    #    created with SyncStatus.Conflict) MUST still recurse to fetch descendants!
+    conflict_local = tmp_path / "ConflictDir"
+    conflict_local.write_text("local file blocking folder", encoding="utf-8")
+    conflict_folder_md = FolderMetadata(
+        name="ConflictDir",
+        path_lower="/conflictdir",
+        path_display="/ConflictDir",
+        id="id:conflictdir",
+        shared=False,
+    )
+    child_folder_md = FolderMetadata(
+        name="Sub",
+        path_lower="/conflictdir/sub",
+        path_display="/ConflictDir/Sub",
+        id="id:conflictdir_sub",
+        shared=False,
+    )
+    with (
+        mock.patch.object(m.client, "get_metadata", return_value=conflict_folder_md),
+        mock.patch.object(
+            m.client,
+            "list_folder_iterator",
+            return_value=iter([ListFolderResult([child_folder_md], False, "c2")]),
+        ) as list_spy,
+    ):
+        assert m.sync.get_remote_item("/conflictdir") is True
+        list_spy.assert_called_once_with("/conflictdir", recursive=True)
+    assert conflict_local.is_dir()
+    assert (conflict_local / "Sub").is_dir()
+    assert any("conflicted copy" in p.name for p in tmp_path.iterdir())
+
 
 def test_continuous_new_errors_do_not_starve_retry_timer(
     m: Maestral, tmp_path: Path
 ) -> None:
-    """Opus r3 nit: new errors arriving every 50s must not push next_retry_at forward forever."""
+    """Astra r2 #2 / Opus r3 nit: continuous new errors every 50s must fire due retries
+    DURING continuous arrival (in both upload and download directions) without needing
+    an error-free cycle."""
     m.sync.dropbox_path = str(tmp_path)
     mgr = m.manager
+    mgr.running.set()
     now = 0.0
-    next_at: float | None = None
-    backoff = _SYNC_ERROR_RETRY_INITIAL
-    retried = 0
+    up_next: float | None = None
+    up_backoff = _SYNC_ERROR_RETRY_INITIAL
+    down_next: float | None = None
+    down_backoff = _SYNC_ERROR_RETRY_INITIAL
+    up_retries: list[float] = []
 
     def spy_retry(*, include_quota_errors: bool = True) -> int:
-        nonlocal retried
-        retried += 1
+        up_retries.append(now)
         return 1
 
     with (
         mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
         mock.patch.object(m.sync, "queue_upload_error_retries", side_effect=spy_retry),
     ):
-        for i in range(4):
+        # Continuous error arrivals at t = 0, 50, 100, 150, 200 (every call has a new error).
+        for i in range(5):
             f = tmp_path / f"f{i}.txt"
             f.write_text("x", encoding="utf-8")
             m.sync._handle_sync_error(
                 DropboxServerError("503", "err", dbx_path=f"/f{i}.txt", local_path=str(f)),
                 direction=SyncDirection.Up,
             )
-            next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+            m.sync._handle_sync_error(
+                DropboxServerError(
+                    "503", "err", dbx_path=f"/d{i}.txt", local_path=str(tmp_path / f"d{i}.txt")
+                ),
+                direction=SyncDirection.Down,
+            )
+            up_next, up_backoff = mgr._maybe_retry_upload_errors(up_next, up_backoff)
+            down_next, down_backoff = mgr._maybe_retry_download_errors(
+                mgr._generation, mgr.running, down_next, down_backoff
+            )
             now += 50.0
-        # First error at t=0 scheduled retry at t=60; new error at t=50 kept target <=60,
-        # so by t=100 at least one retry has fired!
-        assert next_at is not None
-        assert next_at <= 60.0 or retried >= 1
-        now = max(now, next_at)
-        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
-        assert retried >= 1
+
+    # Retries MUST have fired at t=100 (for t=60 deadline) and t=200 (for t=160 deadline)
+    # during continuous new error arrivals with zero quiet cycles!
+    assert up_retries == [100.0, 200.0]
+    assert "/d0.txt" in mgr.download_queue
+    assert "/d1.txt" in mgr.download_queue
+    assert "/d2.txt" in mgr.download_queue

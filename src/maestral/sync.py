@@ -5146,7 +5146,11 @@ class SyncEngine:
             with self.activity.batch() as track:
                 track(event)
                 e = self._create_local_entry(event)
-            success = e.status in (SyncStatus.Done, SyncStatus.Skipped)
+            success = e.status in (
+                SyncStatus.Done,
+                SyncStatus.Skipped,
+                SyncStatus.Conflict,
+            )
 
             if success and event.is_directory and not event.is_deleted:
                 success = self._get_remote_folder(dbx_path)
@@ -5186,7 +5190,8 @@ class SyncEngine:
                     download_res = self.apply_remote_changes(sync_events)
 
                     success = success and all(
-                        e.status in (SyncStatus.Done, SyncStatus.Skipped)
+                        e.status
+                        in (SyncStatus.Done, SyncStatus.Skipped, SyncStatus.Conflict)
                         for e in download_res
                     )
 

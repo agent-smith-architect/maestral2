@@ -1621,19 +1621,25 @@ class SyncManager:
         if not non_quota_errors:
             return None, _SYNC_ERROR_RETRY_INITIAL
 
+        # Execute an already-due retry BEFORE resetting backoff so continuous new
+        # errors cannot starve due retries.
+        if next_retry_at is not None and now >= next_retry_at:
+            self.sync.queue_upload_error_retries(include_quota_errors=False)
+            next_backoff = (
+                _SYNC_ERROR_RETRY_INITIAL
+                if new_error_arrived
+                else min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            )
+            return now + next_backoff, next_backoff
+
         # Reset backoff when a brand-new upload error appears so a permanent error
         # waiting at 60 min never delays newly failed transient uploads, while using
-        # min(existing, now + 60) so steady new errors cannot starve existing retries.
+        # min(existing, now + 60) so steady new errors cannot push back an earlier deadline.
         if new_error_arrived or next_retry_at is None:
             target = now + _SYNC_ERROR_RETRY_INITIAL
             if next_retry_at is not None:
                 target = min(next_retry_at, target)
             return target, _SYNC_ERROR_RETRY_INITIAL
-
-        if now >= next_retry_at:
-            self.sync.queue_upload_error_retries(include_quota_errors=False)
-            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
-            return now + next_backoff, next_backoff
 
         return next_retry_at, backoff
 
@@ -1661,13 +1667,7 @@ class SyncManager:
         if not download_errors:
             return None, _SYNC_ERROR_RETRY_INITIAL
 
-        if new_error_arrived or next_retry_at is None:
-            target = now + _SYNC_ERROR_RETRY_INITIAL
-            if next_retry_at is not None:
-                target = min(next_retry_at, target)
-            return target, _SYNC_ERROR_RETRY_INITIAL
-
-        if now >= next_retry_at:
+        if next_retry_at is not None and now >= next_retry_at:
             for err in download_errors:
                 if not self._is_current_generation(gen, running):
                     break
@@ -1678,8 +1678,18 @@ class SyncManager:
                     continue
                 if err.dbx_path_lower not in self.download_queue:
                     self.download_queue.put(err.dbx_path_lower)
-            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            next_backoff = (
+                _SYNC_ERROR_RETRY_INITIAL
+                if new_error_arrived
+                else min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            )
             return now + next_backoff, next_backoff
+
+        if new_error_arrived or next_retry_at is None:
+            target = now + _SYNC_ERROR_RETRY_INITIAL
+            if next_retry_at is not None:
+                target = min(next_retry_at, target)
+            return target, _SYNC_ERROR_RETRY_INITIAL
 
         return next_retry_at, backoff
 
