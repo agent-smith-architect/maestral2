@@ -476,42 +476,98 @@ def move(
         return err
 
 
-def walk(
+def _walk(
     root: str | bytes,
     listdir: Callable[[str], Iterable["os.DirEntry[str]"]] = os.scandir,
+    on_error: Callable[[str, OSError], None] | None = None,
+    *,
+    _is_root: bool = True,
 ) -> Iterator[tuple[str, os.stat_result]]:
-    """
-    Iterates recursively over the content of a folder.
+    root_str = os.fsdecode(root)
+    try:
+        entries = listdir(root_str)
+    except OSError as exc:
+        if not _is_root and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+            return
+        if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
+            err_path = (
+                os.fsdecode(exc.filename)
+                if getattr(exc, "filename", None)
+                else root_str
+            )
+            on_error(err_path, exc)
+            return
+        raise
 
-    :param root: Root folder to walk.
-    :param listdir: Function to call to get the folder content.
-    :returns: Iterator over (path, stat) results.
-    """
-    entries = listdir(os.fsdecode(root))
     ctx: contextlib.AbstractContextManager[Iterable["os.DirEntry[str]"]] = (
         entries  # type: ignore[assignment]
         if hasattr(entries, "__enter__")
         else contextlib.nullcontext(entries)
     )
     with ctx as it:
-        for entry in it:
+        iterator = iter(it)
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except OSError as exc:
+                if not _is_root and exc.errno in (
+                    errno.ENOENT,
+                    errno.ENOTDIR,
+                    errno.EINVAL,
+                ):
+                    return
+                if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
+                    err_path = (
+                        os.fsdecode(exc.filename)
+                        if getattr(exc, "filename", None)
+                        else root_str
+                    )
+                    on_error(err_path, exc)
+                    return
+                raise
+
             try:
                 path = entry.path
                 stat = entry.stat(follow_symlinks=False)
-
-                yield path, stat
-
-                if S_ISDIR(stat.st_mode):
-                    yield from walk(entry.path, listdir)
-
             except OSError as exc:
                 # Directory or entry may have been deleted between finding it in the
-                # directory list of its parent and statting or listing its contents. Skip
-                # the missing entry and continue walking its siblings.
+                # directory list of its parent and statting or listing its contents.
                 if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
                     continue
-                else:
-                    raise
+                if on_error is not None and exc.errno in (errno.EACCES, errno.EPERM):
+                    err_path = (
+                        os.fsdecode(exc.filename)
+                        if getattr(exc, "filename", None)
+                        else os.fsdecode(entry.path)
+                    )
+                    on_error(err_path, exc)
+                    continue
+                raise
+
+            yield path, stat
+
+            if S_ISDIR(stat.st_mode):
+                yield from _walk(entry.path, listdir, on_error=on_error, _is_root=False)
+
+
+def walk(
+    root: str | bytes,
+    listdir: Callable[[str], Iterable["os.DirEntry[str]"]] = os.scandir,
+    on_error: Callable[[str, OSError], None] | None = None,
+) -> Iterator[tuple[str, os.stat_result]]:
+    """
+    Iterates recursively over the content of a folder.
+
+    :param root: Root folder to walk.
+    :param listdir: Function to call to get the folder content.
+    :param on_error: Optional callback invoked with ``(path, exc)`` on permission
+        errors (``EACCES``/``EPERM``). Returning normally skips the unreadable entry
+        or subtree; raising propagates the error.
+    :returns: Iterator over (path, stat) results.
+    """
+    yield from _walk(root, listdir, on_error=on_error, _is_root=True)
 
 
 # ==== miscellaneous utilities =========================================================

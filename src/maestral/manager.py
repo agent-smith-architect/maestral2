@@ -68,6 +68,8 @@ __all__ = ["SyncManager"]
 DROPBOX_API_HOSTNAME = "https://" + API_HOST
 _MIGRATION_DIR_PREFIX = ".maestral-migration-"
 _IDLE_ROOT_CHECK_INTERVAL = 5 * 60  # seconds
+_SYNC_ERROR_RETRY_INITIAL = 60.0  # seconds
+_SYNC_ERROR_RETRY_MAX = 60.0 * 60.0  # seconds
 
 
 P = ParamSpec("P")
@@ -122,6 +124,13 @@ class PersistentQueue(Generic[T]):
         with self._lock:
             self._persistent.discard(item)
             self._queue.task_done()
+
+    def requeue(self, item: T) -> None:
+        """Returns an in-flight item back to the queue without dropping persistence."""
+        with self._lock:
+            self._queue.task_done()
+            self._persistent.add(item)
+            self._queue.put(item)
 
     def __contains__(self, entry: Any) -> bool:
         return entry in self._persistent
@@ -1442,6 +1451,54 @@ class SyncManager:
 
         _free_memory()
 
+    def _maybe_retry_upload_errors(
+        self, next_retry_at: float | None, backoff: float
+    ) -> tuple[float | None, float]:
+        if not self.sync.upload_errors:
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        now = time.monotonic()
+        if next_retry_at is None:
+            return now + backoff, backoff
+
+        if now >= next_retry_at:
+            self.sync.queue_upload_error_retries()
+            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            return now + next_backoff, next_backoff
+
+        return next_retry_at, backoff
+
+    def _maybe_retry_download_errors(
+        self,
+        gen: int,
+        running: Event,
+        next_retry_at: float | None,
+        backoff: float,
+    ) -> tuple[float | None, float]:
+        download_errors = self.sync.download_errors
+        if not download_errors:
+            return None, _SYNC_ERROR_RETRY_INITIAL
+
+        now = time.monotonic()
+        if next_retry_at is None:
+            return now + backoff, backoff
+
+        if now >= next_retry_at:
+            for err in download_errors:
+                if not self._is_current_generation(gen, running):
+                    break
+                if self.sync.is_excluded_by_user(err.dbx_path_lower):
+                    self.sync.clear_sync_errors_for_path(
+                        err.dbx_path_lower, direction=SyncDirection.Down
+                    )
+                    continue
+                if err.dbx_path_lower not in self.download_queue:
+                    self.download_queue.put(err.dbx_path_lower)
+            next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+            return now + next_backoff, next_backoff
+
+        return next_retry_at, backoff
+
     def download_worker_added_item(
         self,
         running: Event,
@@ -1463,23 +1520,33 @@ class SyncManager:
         cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
+        retry_backoff = _SYNC_ERROR_RETRY_INITIAL
+        next_retry_at: float | None = None
+
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
                 with self._handle_sync_thread_errors(running, autostart, gen):
+                    next_retry_at, retry_backoff = self._maybe_retry_download_errors(
+                        gen, running, next_retry_at, retry_backoff
+                    )
                     try:
                         dbx_path_lower = self.download_queue.get(timeout=2)
                     except Empty:
                         continue
 
                     if not self._is_current_generation(gen, running):
-                        self.download_queue.put(dbx_path_lower)
+                        self.download_queue.requeue(dbx_path_lower)
                         return
 
                     with self.sync.sync_lock:
                         if not self._is_current_generation(gen, running):
-                            self.download_queue.put(dbx_path_lower)
+                            self.download_queue.requeue(dbx_path_lower)
                             return
-                        self.sync.get_remote_item(dbx_path_lower)
+                        try:
+                            self.sync.get_remote_item(dbx_path_lower)
+                        except BaseException:
+                            self.download_queue.requeue(dbx_path_lower)
+                            raise
                         self.download_queue.task_done(dbx_path_lower)
                         self._logger.info(IDLE)
 
@@ -1506,9 +1573,15 @@ class SyncManager:
         cancel = self._cancel_event if cancel_event is None else cancel_event
         startup_completed.wait()
 
+        retry_backoff = _SYNC_ERROR_RETRY_INITIAL
+        next_retry_at: float | None = None
+
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
                 with self._handle_sync_thread_errors(running, autostart, gen):
+                    next_retry_at, retry_backoff = self._maybe_retry_upload_errors(
+                        next_retry_at, retry_backoff
+                    )
                     has_changes = self.sync.wait_for_local_changes()
 
                     if not self._is_current_generation(gen, running):
@@ -1604,7 +1677,11 @@ class SyncManager:
                                 startup_completed.set()
                                 return
                             dbx_path = self.download_queue.get()
-                            self.sync.get_remote_item(dbx_path)
+                            try:
+                                self.sync.get_remote_item(dbx_path)
+                            except BaseException:
+                                self.download_queue.requeue(dbx_path)
+                                raise
                             self.download_queue.task_done(dbx_path)
 
                         if not self._is_current_generation(gen, running):

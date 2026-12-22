@@ -3636,9 +3636,11 @@ class SyncEngine:
 
             self._logger.info("Indexing local changes...")
 
+            unreadable_dirs_lower: set[str] = set()
             try:
                 events, local_cursor = self._get_local_changes_while_inactive(
-                    retry_paths_lower=failed_upload_paths_lower
+                    retry_paths_lower=failed_upload_paths_lower,
+                    unreadable_dirs_lower=unreadable_dirs_lower,
                 )
             except OSError as err:
                 if err.filename == self.dropbox_path:
@@ -3657,8 +3659,9 @@ class SyncEngine:
             else:
                 self._logger.debug("No local changes while inactive")
 
-            # Prune only stale upload errors whose local items no longer exist (and are
-            # not indexed) or are now excluded / mignored.
+            # Prune stale upload errors whose local items no longer exist (and are
+            # not indexed), are now excluded / mignored, or were unreadable directories
+            # that are now readable and already indexed.
             for upload_err in prior_upload_errors:
                 local_path = upload_err.local_path
                 still_exists = bool(local_path and exists(local_path))
@@ -3668,9 +3671,26 @@ class SyncEngine:
                     or (bool(local_path) and self.is_excluded(local_path))
                     or self._is_mignore_path(upload_err.dbx_path, is_dir=is_dir_local)
                 )
-                if is_ignored_now or (
-                    not still_exists
-                    and self.get_index_entry(upload_err.dbx_path_lower) is None
+                dir_perm_resolved = (
+                    upload_err.type == "InsufficientPermissionsError"
+                    and is_dir_local
+                    and not any(
+                        is_equal_or_child(upload_err.dbx_path_lower, u)
+                        for u in unreadable_dirs_lower
+                    )
+                    and self.get_index_entry(upload_err.dbx_path_lower) is not None
+                )
+                if (
+                    is_ignored_now
+                    or dir_perm_resolved
+                    or (
+                        not still_exists
+                        and self.get_index_entry(upload_err.dbx_path_lower) is None
+                        and not any(
+                            is_equal_or_child(upload_err.dbx_path_lower, u)
+                            for u in unreadable_dirs_lower
+                        )
+                    )
                 ):
                     self.clear_sync_errors_for_path(
                         upload_err.dbx_path_lower, direction=SyncDirection.Up
@@ -3784,8 +3804,40 @@ class SyncEngine:
         local_hash = self.get_local_hash(local_path)
         return local_hash is not None and local_hash != index_entry.content_hash
 
+    def _record_unreadable_walk_path(
+        self,
+        failing_path: str,
+        exc: OSError,
+        unreadable_dirs_lower: set[str],
+    ) -> None:
+        """
+        Records a per-path permission sync error during local walks and marks the
+        subtree unreadable so deletion detection never removes inaccessible items
+        from Dropbox. Re-raises when the root Dropbox directory itself is unreadable.
+        """
+        if normalize(osp.abspath(failing_path)) == normalize(
+            osp.abspath(self.dropbox_path)
+        ):
+            raise exc
+
+        try:
+            dbx_path = self.to_dbx_path(failing_path)
+        except ValueError:
+            raise exc
+
+        unreadable_dirs_lower.add(normalize(dbx_path))
+        maestral_err = os_to_maestral_error(
+            exc, dbx_path=dbx_path, local_path=failing_path
+        )
+        if isinstance(maestral_err, SyncError):
+            self._handle_sync_error(maestral_err, direction=SyncDirection.Up)
+        else:
+            raise maestral_err
+
     def _get_local_changes_while_inactive(
-        self, retry_paths_lower: Collection[str] = ()
+        self,
+        retry_paths_lower: Collection[str] = (),
+        unreadable_dirs_lower: set[str] | None = None,
     ) -> tuple[list[FileSystemEvent], float]:
         """
         Retrieves all local changes since the last sync by performing a full scan of the
@@ -3800,6 +3852,8 @@ class SyncEngine:
 
         :param retry_paths_lower: Normalized Dropbox paths with persisted upload errors
             that must be retried regardless of mtime vs ``local_cursor``.
+        :param unreadable_dirs_lower: Optional output set populated with normalized
+            Dropbox paths of unreadable subtrees encountered during the walk.
         :returns: Tuple containing local file system events and a cursor / timestamp
             for the changes.
         """
@@ -3808,6 +3862,8 @@ class SyncEngine:
         snapshot_time = time.time()
         retry_set = set(retry_paths_lower)
         observed_unicode_norm: set[str] = set()
+        if unreadable_dirs_lower is None:
+            unreadable_dirs_lower = set()
         self._refresh_pending_excluded_cache()
         with self._database_access():
             hash_map: dict[
@@ -3827,7 +3883,13 @@ class SyncEngine:
             }
 
         # Get modified or added items.
-        for local_path, stat in walk(self.dropbox_path, self._scandir_with_ignore):
+        for local_path, stat in walk(
+            self.dropbox_path,
+            self._scandir_with_ignore,
+            on_error=lambda p, exc: self._record_unreadable_walk_path(
+                p, exc, unreadable_dirs_lower
+            ),
+        ):
             if self.is_pending_excluded_deletion(self.to_dbx_path_lower(local_path)):
                 continue
             observed_unicode_norm.add(normalize_unicode(local_path))
@@ -3893,8 +3955,22 @@ class SyncEngine:
                     event1 = FileCreatedEvent(local_path)
                     changes += [event0, event1]
 
+        # Do not emit events for directories that proved unreadable when descended into;
+        # otherwise creating an unreadable new folder would clear its permission error.
+        if unreadable_dirs_lower:
+            changes = [
+                ev
+                for ev in changes
+                if self.to_dbx_path_lower(ev.src_path) not in unreadable_dirs_lower
+            ]
+
         # Get deleted items.
         for entry in self.iter_index():
+            if unreadable_dirs_lower and any(
+                is_equal_or_child(entry.dbx_path_lower, unreadable)
+                for unreadable in unreadable_dirs_lower
+            ):
+                continue
             local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
             is_mignore = self._is_mignore_path(entry.dbx_path_cased, entry.is_directory)
             exists_or_unicode_equiv = (
@@ -5508,6 +5584,7 @@ class SyncEngine:
         :returns: Whether download was successful.
         """
         with self.sync_lock:
+            success = True
             try:
                 idx = 0
 
@@ -7419,6 +7496,42 @@ class SyncEngine:
 
             self._logger.debug('Renamed "%s" to "%s"', local_path_old, event.local_path)
 
+    def queue_upload_error_retries(self) -> int:
+        """
+        Queues local rescans for stored upload errors so transient failures (such as
+        server errors, quota recovery, or resolved directory permissions) recover
+        without waiting for a disconnect or restart. Prunes errors for items that
+        no longer exist (and are not indexed) or are now excluded/mignored.
+
+        :returns: Number of stored upload errors queued for retry.
+        """
+        errors = self.upload_errors
+        if not errors:
+            return 0
+
+        retried = 0
+        for err in errors:
+            local_path = err.local_path or self.to_local_path_from_cased(err.dbx_path)
+            still_exists = bool(local_path and exists(local_path))
+            is_dir_local = bool(local_path and isdir(local_path))
+            is_ignored_now = (
+                self.is_excluded_by_user(err.dbx_path_lower)
+                or (bool(local_path) and self.is_excluded(local_path))
+                or self._is_mignore_path(err.dbx_path, is_dir=is_dir_local)
+            )
+            if is_ignored_now or (
+                not still_exists and self.get_index_entry(err.dbx_path_lower) is None
+            ):
+                self.clear_sync_errors_for_path(
+                    err.dbx_path_lower, direction=SyncDirection.Up
+                )
+                continue
+
+            self.rescan(local_path)
+            retried += 1
+
+        return retried
+
     def rescan(self, local_path: str | bytes) -> None:
         """
         Forces a rescan of a local path: schedules created events for every folder,
@@ -7433,25 +7546,62 @@ class SyncEngine:
             self.fs_events.queue_event(FileModifiedEvent(local_path))
 
         elif isdir(local_path):
-            self.fs_events.queue_event(DirCreatedEvent(local_path))
+            unreadable_dirs_lower: set[str] = set()
+            readable_dirs_lower: set[str] = set()
+            child_events: list[FileSystemEvent] = []
 
             # Add created and modified events for children as appropriate.
 
-            for path, stat in walk(local_path, self._scandir_with_ignore):
+            for path, stat in walk(
+                local_path,
+                self._scandir_with_ignore,
+                on_error=lambda p, exc: self._record_unreadable_walk_path(
+                    p, exc, unreadable_dirs_lower
+                ),
+            ):
                 if S_ISDIR(stat.st_mode):
-                    self.fs_events.queue_event(DirCreatedEvent(path))
+                    readable_dirs_lower.add(self.to_dbx_path_lower(path))
+                    child_events.append(DirCreatedEvent(path))
                 else:
-                    self.fs_events.queue_event(FileModifiedEvent(path))
-
-            # Add deleted events for children.
+                    child_events.append(FileModifiedEvent(path))
 
             dbx_path_lower = self.to_dbx_path_lower(local_path)
+            if dbx_path_lower not in unreadable_dirs_lower:
+                self.fs_events.queue_event(DirCreatedEvent(local_path))
+                readable_dirs_lower.add(dbx_path_lower)
+            for ev in child_events:
+                if (
+                    not unreadable_dirs_lower
+                    or self.to_dbx_path_lower(ev.src_path) not in unreadable_dirs_lower
+                ):
+                    self.fs_events.queue_event(ev)
+
+            # Clear previously recorded directory permission errors once readable.
+            for err in self.sync_errors_for_path(
+                dbx_path_lower, direction=SyncDirection.Up
+            ):
+                if (
+                    err.type == "InsufficientPermissionsError"
+                    and err.dbx_path_lower in readable_dirs_lower
+                    and err.dbx_path_lower not in unreadable_dirs_lower
+                    and self.get_index_entry(err.dbx_path_lower) is not None
+                ):
+                    self.clear_sync_errors_for_path(
+                        err.dbx_path_lower, direction=SyncDirection.Up
+                    )
+
+            # Add deleted events for children, suppressing unreadable subtrees.
 
             with self._database_access():
                 query = PathTreeQuery(IndexEntry.dbx_path_lower, dbx_path_lower)
                 entries = self._index_table.select(query)
 
             for entry in entries:
+                if unreadable_dirs_lower and any(
+                    is_equal_or_child(entry.dbx_path_lower, unreadable)
+                    for unreadable in unreadable_dirs_lower
+                ):
+                    continue
                 child_path = self.to_local_path_from_cased(entry.dbx_path_cased)
                 if not exists(child_path):
                     if entry.is_directory:
