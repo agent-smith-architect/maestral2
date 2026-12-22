@@ -1,3 +1,18 @@
+## v2.4.0
+
+* Failed transfers retry automatically, with longer waits after repeated
+  failures. Interrupted folder downloads resume, and a storage limit on
+  Dropbox still allows deletions and smaller uploads that fit.
+* An unreadable subfolder now shows a sync issue while other folders keep
+  syncing. Maestral protects its contents from mistaken remote deletion.
+* A local scan checks for missed changes after 24 hours of running time.
+  Live scans preserve tracked items that still exist when `.mignore` changes.
+  Restarting or resuming sync can still remove newly ignored items from
+  Dropbox while keeping the local copies.
+* Sync status reflects active transfers across workers. Maestral spends
+  less time hashing ignored files, writing idle state and checking healthy
+  connections. Continuous file changes no longer delay uploads indefinitely.
+
 ## v2.3.7
 
 * Maestral skips saving unchanged account details, storage usage and
