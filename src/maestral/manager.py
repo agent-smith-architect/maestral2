@@ -70,6 +70,7 @@ _MIGRATION_DIR_PREFIX = ".maestral-migration-"
 _IDLE_ROOT_CHECK_INTERVAL = 5 * 60  # seconds
 _SYNC_ERROR_RETRY_INITIAL = 60.0  # seconds
 _SYNC_ERROR_RETRY_MAX = 60.0 * 60.0  # seconds
+_HEALTHY_CONNECTION_CHECK_INTERVAL = 60  # seconds
 
 
 P = ParamSpec("P")
@@ -1392,7 +1393,14 @@ class SyncManager:
 
                 self.connected = connected
 
-            self._connection_helper_stop.wait(self.connection_check_interval)
+            wait_interval = (
+                _HEALTHY_CONNECTION_CHECK_INTERVAL
+                if self.connected
+                and self.running.is_set()
+                and self.connection_check_interval >= 10
+                else self.connection_check_interval
+            )
+            self._connection_helper_stop.wait(wait_interval)
 
     def download_worker(
         self,
@@ -1624,9 +1632,8 @@ class SyncManager:
                     self.sync.ensure_dropbox_folder_present()
 
                     if has_changes:
-                        self._logger.info(SYNCING)
-                        self.sync.upload_sync_cycle()
-                        self._logger.info(IDLE)
+                        if self.sync.upload_sync_cycle():
+                            self._logger.info(IDLE)
 
         _free_memory()
 

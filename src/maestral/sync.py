@@ -75,6 +75,7 @@ from .constants import (
     FILE_CACHE,
     IDLE,
     MIGNORE_FILE,
+    SYNCING,
 )
 from .core import (
     DeletedMetadata,
@@ -764,6 +765,7 @@ class SyncEngine:
         self._upload_quota_message = (
             "You do not have enough space on Dropbox to move or copy the files."
         )
+        self._last_cursor_save_mono = 0.0
 
         # Initialize SQLite database.
         self._db_path = get_data_path("maestral", f"{self.config_name}.db")
@@ -2358,6 +2360,7 @@ class SyncEngine:
         with self.sync_lock:
             self._local_cursor = last_sync
             self._state.set("sync", "lastsync", last_sync)
+            self._last_cursor_save_mono = time.monotonic()
 
         self._logger.debug("Local cursor saved: %s", last_sync)
 
@@ -3633,14 +3636,76 @@ class SyncEngine:
     def _sync_event_from_fs_event(self, fs_event: FileSystemEvent) -> SyncEvent:
         return SyncEvent.from_file_system_event(fs_event, self)
 
+    def _filter_fs_events_before_hashing(
+        self, fs_events: list[FileSystemEvent]
+    ) -> list[FileSystemEvent]:
+        """
+        Drops excluded, mignored, and ignored-symlink raw events before hashing so
+        busy ignored files never incur full-file hash reads. Preserves the invariant
+        that already-indexed paths are not ignored, and reloads ``.mignore`` first if
+        the batch itself modifies ``.mignore``.
+        """
+        if not fs_events:
+            return []
+
+        mignore_dbx_path = f"/{MIGNORE_FILE}"
+        for fs_event in fs_events:
+            to_path = os.fsdecode(
+                fs_event.dest_path if is_moved(fs_event) else fs_event.src_path
+            )
+            try:
+                if self.to_dbx_path_lower(to_path) == mignore_dbx_path:
+                    self._logger.info("Reloading %s rules", MIGNORE_FILE)
+                    self.load_mignore_file()
+                    self._prune_mignored_upload_errors()
+                    break
+            except ValueError:
+                continue
+
+        has_mignore = len(self.mignore_rules.patterns) > 0
+        filtered: list[FileSystemEvent] = []
+        for fs_event in fs_events:
+            to_path = os.fsdecode(
+                fs_event.dest_path if is_moved(fs_event) else fs_event.src_path
+            )
+            if self.is_excluded(to_path):
+                continue
+            try:
+                dbx_path = self.to_dbx_path(to_path)
+            except ValueError:
+                filtered.append(fs_event)
+                continue
+
+            dbx_path_lower = normalize(dbx_path)
+            if has_mignore and self._is_mignore_path(
+                dbx_path, is_dir=fs_event.is_directory
+            ):
+                if not self.get_local_rev(dbx_path_lower):
+                    continue
+
+            if (
+                self._ignore_symlinks
+                and not is_deleted(fs_event)
+                and osp.islink(to_path)
+                and not self.get_local_rev(dbx_path_lower)
+            ):
+                continue
+
+            filtered.append(fs_event)
+
+        return filtered
+
     def _sync_events_from_fs_events(
         self, fs_events: list[FileSystemEvent]
     ) -> list[SyncEvent]:
         """Convert local file system events to sync events. This is done in a thread
         pool to parallelize content hashing."""
+        filtered = self._filter_fs_events_before_hashing(fs_events)
+        if not filtered:
+            return []
         res = do_parallel(
             self._bind_current_cancel(self._sync_event_from_fs_event),
-            fs_events,
+            filtered,
             thread_name_prefix="maestral-local-indexer",
         )
         return list(res)
@@ -4096,7 +4161,7 @@ class SyncEngine:
         if self._is_cancelled():
             raise CancelledError("Sync cancelled")
 
-    def upload_sync_cycle(self) -> None:
+    def upload_sync_cycle(self) -> bool:
         """
         Performs a full upload sync cycle by calling in order:
 
@@ -4105,32 +4170,53 @@ class SyncEngine:
 
         Handles updating the local cursor for you. If monitoring for local file events
         was interrupted, call :meth:`upload_local_changes_while_inactive` instead.
+
+        :returns: Whether any non-empty sync work was executed in this cycle.
         """
         with self.sync_lock:
             if self.fs_events.events_lost:
+                self._logger.info(SYNCING)
                 self._reconcile_after_events_lost()
-                return
+                return True
+            did_work = False
             if self._pending_excluded_deletions:
+                self._logger.info(SYNCING)
+                did_work = True
                 self.resume_pending_excluded_deletions()
             changes, cursor = self.list_local_changes()
-            self.apply_local_changes(changes)
+            if changes:
+                if not did_work:
+                    self._logger.info(SYNCING)
+                did_work = True
+                self.apply_local_changes(changes)
 
-            conflicts = [e for e in changes if e.status is SyncStatus.Conflict]
-            self.notify_user(conflicts)
+                conflicts = [e for e in changes if e.status is SyncStatus.Conflict]
+                self.notify_user(conflicts)
 
             if not self.fs_events.events_lost:
-                self.local_cursor = cursor
+                if did_work or (
+                    time.monotonic() - self._last_cursor_save_mono >= 60.0
+                ):
+                    self.local_cursor = cursor
+                else:
+                    self._local_cursor = cursor
 
-            # Free memory early to prevent fragmentation.
+            # Free memory early to prevent fragmentation on non-empty batches.
             del changes
-            self._clear_caches()
-            gc.collect()
+            if did_work:
+                self._clear_caches()
+                gc.collect()
 
             if self._is_cancelled():
                 raise CancelledError("Sync cancelled")
 
+            return did_work
+
     def list_local_changes(
-        self, delay: float = 1, max_batch_size: int = 1000
+        self,
+        delay: float = 1,
+        max_batch_size: int = 1000,
+        max_batch_wait: float = 10.0,
     ) -> tuple[list[SyncEvent], float]:
         """
         Returns a bounded batch of local changes with at most one entry per path.
@@ -4138,20 +4224,25 @@ class SyncEngine:
         :param delay: Delay in sec to wait for subsequent changes before returning.
         :param max_batch_size: Maximum raw events collected in a single batch so
             continuous file churn cannot starve uploads or stall shutdown.
+        :param max_batch_wait: Hard wall-clock limit in sec for collecting a single
+            batch so steady chatter cannot delay uploads indefinitely.
         :returns: (list of sync times events, time_stamp)
         """
         events: list[FileSystemEvent] = []
         prev_cursor = self.local_cursor
         local_cursor = time.time()
         poll_slice = min(0.2, max(0.01, delay))
-        deadline = time.monotonic() + delay
+        start_mono = time.monotonic()
+        hard_deadline = start_mono + max(delay, max_batch_wait)
+        deadline = start_mono + delay
         hit_batch_cap = False
 
-        # Keep collecting events until idle for `delay`, cancelled, or batch capped.
+        # Keep collecting events until idle for `delay`, hard limit reached,
+        # cancelled, or batch capped.
         while len(events) < max_batch_size:
             if self._is_cancelled():
                 raise CancelledError("Sync cancelled")
-            remaining = deadline - time.monotonic()
+            remaining = min(deadline, hard_deadline) - time.monotonic()
             if remaining <= 0:
                 break
             try:
@@ -4181,9 +4272,10 @@ class SyncEngine:
         ):
             local_cursor = prev_cursor
 
-        # Free memory early to prevent fragmentation.
+        # Free memory early to prevent fragmentation on non-empty batches.
         del events
-        gc.collect()
+        if sync_events:
+            gc.collect()
 
         return sync_events, local_cursor
 
@@ -4544,13 +4636,15 @@ class SyncEngine:
         for events in events_for_path.values():
             cleaned_events.extend(events)
 
-        # Free memory early to prevent fragmentation.
+        # Free memory early to prevent fragmentation on large bursts.
+        large_batch = len(events_for_path) >= 100
         del events_for_path
         del moved_from_to
         del moved_events_to_recombine
         del dir_moved_paths
         del dir_deleted_paths
-        gc.collect()
+        if large_batch:
+            gc.collect()
 
         return cleaned_events
 
@@ -5709,9 +5803,13 @@ class SyncEngine:
         """
         with self.sync_lock:
             if self.remote_cursor == "":
-                self._state.set("sync", "last_reindex", time.time())
-                self._state.set("sync", "did_finish_indexing", False)
-                self._state.set("sync", "indexing_counter", 0)
+                self._state.set_many(
+                    [
+                        ("sync", "last_reindex", time.time()),
+                        ("sync", "did_finish_indexing", False),
+                        ("sync", "indexing_counter", 0),
+                    ]
+                )
 
             idx = self._state.get("sync", "indexing_counter")
             is_indexing = not self._state.get("sync", "did_finish_indexing")
@@ -5734,9 +5832,15 @@ class SyncEngine:
 
                 downloaded = self.apply_remote_changes(changes)
 
-                # Save (incremental) remote cursor.
-                self.remote_cursor = cursor
-                self._state.set("sync", "indexing_counter", idx)
+                # Save (incremental) remote cursor in a single state write.
+                if is_indexing:
+                    self._state.set_many(
+                        [("sync", "cursor", cursor), ("sync", "indexing_counter", idx)]
+                    )
+                else:
+                    self._state.set_many(
+                        [("sync", "cursor", cursor)], skip_if_unchanged=True
+                    )
 
                 # Send desktop notifications when not indexing.
                 if not is_indexing:
@@ -5750,8 +5854,13 @@ class SyncEngine:
                 del downloaded
                 gc.collect()
 
-            self._state.set("sync", "did_finish_indexing", True)
-            self._state.set("sync", "indexing_counter", 0)
+            self._state.set_many(
+                [
+                    ("sync", "did_finish_indexing", True),
+                    ("sync", "indexing_counter", 0),
+                ],
+                skip_if_unchanged=True,
+            )
 
             if idx > 0:
                 self._logger.info(IDLE)
