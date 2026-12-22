@@ -204,3 +204,49 @@ def test_disconnect_wakes_connection_monitor_immediately_from_60s_wait(
     assert mgr._connection_helper_wake.is_set()
     assert mgr.autostart.is_set()
     assert not mgr.running.is_set()
+
+    # After waking early on disconnect, connection_monitor paces by connection_check_interval
+    # via _connection_helper_stop.wait so 5xx failures cannot spin restart loops.
+    stop_waits: list[float] = []
+
+    def fake_wake_wait(timeout: float) -> bool:
+        return True
+
+    def fake_stop_wait(timeout: float) -> bool:
+        stop_waits.append(timeout)
+        mgr._connection_helper_running = False
+        return False
+
+    mgr._connection_helper_running = True
+    mgr._connection_helper_stop.clear()
+    with (
+        mock.patch("maestral.manager.check_connection", return_value=True),
+        mock.patch.object(mgr, "start"),
+        mock.patch.object(mgr._connection_helper_wake, "wait", side_effect=fake_wake_wait),
+        mock.patch.object(mgr._connection_helper_stop, "wait", side_effect=fake_stop_wait),
+    ):
+        mgr.connection_monitor()
+
+    assert stop_waits == [mgr.connection_check_interval]
+
+
+def test_empty_upload_sync_cycle_does_not_activate_sync_status(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Opus r3 nit: empty upload cycles never invoke on_work_start / mark SYNCING."""
+    m.sync.dropbox_path = str(tmp_path)
+    activated = False
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def mark_active():
+        nonlocal activated
+        activated = True
+        yield
+
+    with mock.patch.object(m.sync, "list_local_changes", return_value=([], 123.0)):
+        did_work = m.sync.upload_sync_cycle(on_work_start=mark_active)
+
+    assert did_work is False
+    assert activated is False

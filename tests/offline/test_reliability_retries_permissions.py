@@ -470,3 +470,198 @@ def test_permission_error_below_private_dir_and_r_only_dir_and_live_upload(
     finally:
         os.chmod(priv, 0o700)
         os.chmod(r_only, 0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod permissions")
+def test_pending_upload_under_unreadable_dir_does_not_crash_inactive_scan(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Astra #2: indexed _pending_uploads beneath a 0o000 dir survives inactive scan."""
+    m.sync.dropbox_path = str(tmp_path)
+    priv = tmp_path / "priv_pend"
+    priv.mkdir()
+    child = priv / "pending.txt"
+    child.write_text("pending data", encoding="utf-8")
+    _seed_indexed_folder(m, "/priv_pend")
+    _seed_indexed_file(m, "/priv_pend/pending.txt")
+    m.sync._pending_uploads.add("/priv_pend/pending.txt")
+
+    os.chmod(priv, 0o000)
+    try:
+        with mock.patch.object(m.sync, "apply_local_changes"):
+            m.sync.upload_local_changes_while_inactive()
+        assert "/priv_pend/pending.txt" in m.sync._pending_uploads
+    finally:
+        os.chmod(priv, 0o700)
+
+
+def test_upload_retry_serialized_and_stale_deletion_never_removes_new_remote_rev(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Astra #1 (critical): queue_upload_error_retries serializes on sync_lock so it
+    cannot observe a mid-download conflict-copy gap, and _on_local_deleted never
+    deletes a remote file when the matching local file exists on disk."""
+    import threading
+    from maestral.models import ChangeType, SyncEvent, SyncStatus
+
+    m.sync.dropbox_path = str(tmp_path)
+    target = tmp_path / "doc.txt"
+    target.write_text("old local", encoding="utf-8")
+    _seed_indexed_file(m, "/doc.txt", rev="0123456789abc001")
+    m.sync._handle_sync_error(
+        DropboxServerError("503", "err", dbx_path="/doc.txt", local_path=str(target)),
+        direction=SyncDirection.Up,
+    )
+
+    # Layer 1: while download holds sync_lock during conflict-copy move -> new install,
+    # queue_upload_error_retries blocks until sync_lock releases and sees the new file
+    # (never queuing a FileDeletedEvent).
+    in_gap = threading.Event()
+    retry_started = threading.Event()
+    retry_done = threading.Event()
+    queued_events: list[object] = []
+
+    def run_retry() -> None:
+        retry_started.set()
+        m.sync.queue_upload_error_retries()
+        retry_done.set()
+
+    with m.sync.sync_lock:
+        # Simulate download moving original aside to conflict copy while holding sync_lock.
+        target.rename(tmp_path / "doc (conflicted copy).txt")
+        in_gap.set()
+        t = threading.Thread(target=run_retry)
+        t.start()
+        retry_started.wait(timeout=2)
+        # Must NOT complete while sync_lock is held during the temporary missing-file gap.
+        assert not retry_done.wait(timeout=0.05)
+        # Download finishes installing the new remote file and updates index rev.
+        target.write_text("fresh remote revision", encoding="utf-8")
+        _seed_indexed_file(m, "/doc.txt", rev="0123456789abc002")
+
+    t.join(timeout=2)
+    assert retry_done.is_set()
+    while not m.sync.fs_events.local_file_event_queue.empty():
+        queued_events.append(m.sync.fs_events.local_file_event_queue.get_nowait())
+    assert not any(getattr(e, "event_type", None) == "deleted" for e in queued_events)
+
+    # Layer 2 (defense in depth): even if a stale FileDeletedEvent reaches
+    # _on_local_deleted while the freshly installed file exists on disk, client.remove
+    # MUST NOT be called.
+    stale_del = SyncEvent(
+        direction=SyncDirection.Up,
+        item_type=ItemType.File,
+        change_type=ChangeType.Removed,
+        status=SyncStatus.Queued,
+        dbx_path="/doc.txt",
+        dbx_path_lower="/doc.txt",
+        local_path=str(target),
+        size=0,
+        completed=0,
+        sync_time=0.0,
+    )
+    with mock.patch.object(m.client, "remove") as remove_spy:
+        assert m.sync._on_local_deleted(stale_del) is SyncStatus.Skipped
+        remove_spy.assert_not_called()
+
+
+def test_get_remote_item_handles_empty_folder_creation_and_deleted_folder_retry(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Astra #4: get_remote_item applies root folder events directly so empty remote
+    folders are created/indexed and deleted indexed folders are removed without listing."""
+    from maestral.core import DeletedMetadata, FolderMetadata, ListFolderResult
+
+    m.sync.dropbox_path = str(tmp_path)
+
+    # 1. Empty folder creation retry succeeds even when list_folder returns empty entries.
+    empty_md = FolderMetadata(
+        name="EmptyDir",
+        path_lower="/emptydir",
+        path_display="/EmptyDir",
+        id="id:empty",
+        shared=False,
+    )
+    m.sync._handle_sync_error(
+        DropboxServerError(
+            "503", "err", dbx_path="/EmptyDir", local_path=str(tmp_path / "EmptyDir")
+        ),
+        direction=SyncDirection.Down,
+    )
+    with (
+        mock.patch.object(m.client, "get_metadata", return_value=empty_md),
+        mock.patch.object(
+            m.client,
+            "list_folder_iterator",
+            return_value=iter([ListFolderResult([], False, "c1")]),
+        ),
+    ):
+        assert m.sync.get_remote_item("/emptydir") is True
+    assert (tmp_path / "EmptyDir").is_dir()
+    assert m.sync.get_index_entry("/emptydir") is not None
+    assert not any(e.dbx_path_lower == "/emptydir" for e in m.sync.download_errors)
+
+    # 2. Deleted indexed folder retry removes local folder without calling list_folder.
+    del_dir = tmp_path / "GoneDir"
+    del_dir.mkdir()
+    os.utime(del_dir, (1.0, 1.0))
+    _seed_indexed_folder(m, "/GoneDir")
+    m.sync.local_cursor = 10.0
+    m.sync._handle_sync_error(
+        DropboxServerError(
+            "503", "err", dbx_path="/GoneDir", local_path=str(del_dir)
+        ),
+        direction=SyncDirection.Down,
+    )
+    deleted_md = DeletedMetadata(
+        name="GoneDir",
+        path_lower="/gonedir",
+        path_display="/GoneDir",
+    )
+    with (
+        mock.patch.object(m.client, "get_metadata", return_value=deleted_md),
+        mock.patch.object(m.client, "list_folder_iterator") as list_spy,
+    ):
+        assert m.sync.get_remote_item("/gonedir") is True
+        list_spy.assert_not_called()
+    assert not del_dir.exists()
+    assert m.sync.get_index_entry("/gonedir") is None
+    assert not any(e.dbx_path_lower == "/gonedir" for e in m.sync.download_errors)
+
+
+def test_continuous_new_errors_do_not_starve_retry_timer(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Opus r3 nit: new errors arriving every 50s must not push next_retry_at forward forever."""
+    m.sync.dropbox_path = str(tmp_path)
+    mgr = m.manager
+    now = 0.0
+    next_at: float | None = None
+    backoff = _SYNC_ERROR_RETRY_INITIAL
+    retried = 0
+
+    def spy_retry(*, include_quota_errors: bool = True) -> int:
+        nonlocal retried
+        retried += 1
+        return 1
+
+    with (
+        mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
+        mock.patch.object(m.sync, "queue_upload_error_retries", side_effect=spy_retry),
+    ):
+        for i in range(4):
+            f = tmp_path / f"f{i}.txt"
+            f.write_text("x", encoding="utf-8")
+            m.sync._handle_sync_error(
+                DropboxServerError("503", "err", dbx_path=f"/f{i}.txt", local_path=str(f)),
+                direction=SyncDirection.Up,
+            )
+            next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+            now += 50.0
+        # First error at t=0 scheduled retry at t=60; new error at t=50 kept target <=60,
+        # so by t=100 at least one retry has fired!
+        assert next_at is not None
+        assert next_at <= 60.0 or retried >= 1
+        now = max(now, next_at)
+        next_at, backoff = mgr._maybe_retry_upload_errors(next_at, backoff)
+        assert retried >= 1

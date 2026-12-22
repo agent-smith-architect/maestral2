@@ -157,6 +157,7 @@ def test_quota_gate_pauses_uploads_allows_deletions_and_recovers_via_probe(
         assert backoff == 120.0
 
     # Once space becomes available, pause clears and stored upload errors retry immediately.
+    # Backoff does not reset to 60s until the retried uploads actually clear the error.
     now = next_at
     with (
         mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
@@ -167,7 +168,14 @@ def test_quota_gate_pauses_uploads_allows_deletions_and_recovers_via_probe(
         assert probe.call_count == 1
         assert m.sync.upload_quota_paused is False
         retry_spy.assert_called_once_with(include_quota_errors=True)
-        assert backoff == _SYNC_ERROR_RETRY_INITIAL
+        assert backoff == 240.0
+
+    # Once all quota errors clear, backoff resets to initial.
+    m.sync.clear_sync_errors_for_path("/a.txt", direction=SyncDirection.Up)
+    m.sync.clear_sync_errors_for_path("/b.txt", direction=SyncDirection.Up)
+    next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+    assert next_at is None
+    assert backoff == _SYNC_ERROR_RETRY_INITIAL
 
 
 def test_quota_gate_oversized_file_allows_small_files_skips_unchanged_and_no_reupload_loop(
@@ -294,7 +302,61 @@ def test_quota_gate_oversized_file_allows_small_files_skips_unchanged_and_no_reu
         assert m.sync.upload_quota_paused is False
         assert queued_retries == 1
         assert next_at is None
-        assert backoff == _SYNC_ERROR_RETRY_INITIAL
+        assert backoff == 3600.0
+
+    # After /big.bin clears, quota backoff resets to initial.
+    m.sync.clear_sync_errors_for_path("/big.bin", direction=SyncDirection.Up)
+    next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+    assert next_at is None
+    assert backoff == _SYNC_ERROR_RETRY_INITIAL
+
+
+def test_download_refresh_space_usage_does_not_strand_quota_blocked_uploads(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Opus r3 #1 / Astra #3: _refresh_space_usage() from download_worker after remote
+    deletions must not clear the quota gate before _maybe_probe_quota_recovery() queues retries."""
+    m.sync.dropbox_path = str(tmp_path)
+    ev = _file_upload_event(tmp_path, "/blocked.bin", "Z" * 500)
+    full_usage = PersonalSpaceUsage(used=1000, allocated=1000, team_usage=None)
+    freed_usage = PersonalSpaceUsage(used=100, allocated=1000, team_usage=None)
+
+    with (
+        mock.patch.object(m.client, "get_metadata", return_value=None),
+        mock.patch.object(
+            m.client,
+            "upload",
+            side_effect=InsufficientSpaceError(
+                "Could not upload file",
+                "No space",
+                dbx_path="/blocked.bin",
+                local_path=ev.local_path,
+            ),
+        ),
+        mock.patch.object(m.client, "get_space_usage", return_value=full_usage),
+    ):
+        assert m.sync._create_remote_entry(ev).status is SyncStatus.Failed
+        assert m.sync.upload_quota_paused is True
+
+    mgr = m.manager
+    # Download worker sees remote deletions and refreshes display usage -> gate stays active!
+    with mock.patch.object(m.client, "get_space_usage", return_value=freed_usage):
+        assert mgr._refresh_space_usage() == freed_usage
+    assert m.sync.upload_quota_paused is True
+
+    # Dedicated quota probe then releases gate AND queues the blocked file for retry.
+    now = 0.0
+    with (
+        mock.patch("maestral.manager.time.monotonic", side_effect=lambda: now),
+        mock.patch.object(m.client, "get_space_usage", return_value=freed_usage),
+        mock.patch.object(m.sync, "rescan") as rescan_spy,
+    ):
+        next_at, backoff = mgr._maybe_probe_quota_recovery(None, _SYNC_ERROR_RETRY_INITIAL)
+        assert next_at == 60.0
+        now = 60.0
+        next_at, backoff = mgr._maybe_probe_quota_recovery(next_at, backoff)
+        assert m.sync.upload_quota_paused is False
+        rescan_spy.assert_called_once_with(ev.local_path)
 
 
 def test_sync_error_logs_warning_without_fatal_error_and_traceback_only_at_debug(

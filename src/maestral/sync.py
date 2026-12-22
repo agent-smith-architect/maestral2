@@ -27,7 +27,7 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pprint import pformat
 from queue import Empty
@@ -3088,6 +3088,10 @@ class SyncEngine:
             for pending_lower in prior_pending_uploads:
                 if pending_lower not in self._pending_uploads:
                     continue
+                if unreadable_dirs_lower and any(
+                    is_equal_or_child(pending_lower, u) for u in unreadable_dirs_lower
+                ):
+                    continue
                 pending_local = ""
                 pending_dbx = pending_lower
                 index_entry = self.get_index_entry(pending_lower)
@@ -3096,21 +3100,37 @@ class SyncEngine:
                     pending_local = self.to_local_path_from_cased(
                         index_entry.dbx_path_cased
                     )
-                if not pending_local or not exists(pending_local):
+                if pending_local:
+                    pending_exists, _, pending_perm_err = self._safe_path_status(
+                        pending_local
+                    )
+                    if pending_perm_err is not None:
+                        continue
+                else:
+                    pending_exists = False
+                if not pending_local or not pending_exists:
                     try:
                         pending_local = to_existing_unnormalized_path(
                             pending_lower,
                             root=self.dropbox_path,
                         )
                         pending_dbx = self.to_dbx_path(pending_local)
+                    except PermissionError:
+                        continue
                     except (FileNotFoundError, NotADirectoryError, ValueError):
                         if not pending_local:
                             try:
                                 pending_local = self.to_local_path(pending_lower)
                             except Exception:
                                 pending_local = ""
-                still_exists = bool(pending_local and exists(pending_local))
-                is_dir_local = bool(pending_local and isdir(pending_local))
+                if pending_local:
+                    still_exists, is_dir_local, perm_err = self._safe_path_status(
+                        pending_local
+                    )
+                    if perm_err is not None:
+                        continue
+                else:
+                    still_exists, is_dir_local = False, False
                 is_ignored_now = (
                     self.is_excluded_by_user(pending_lower)
                     or (bool(pending_local) and self.is_excluded(pending_local))
@@ -3454,7 +3474,10 @@ class SyncEngine:
         if self._is_cancelled():
             raise CancelledError("Sync cancelled")
 
-    def upload_sync_cycle(self) -> bool:
+    def upload_sync_cycle(
+        self,
+        on_work_start: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> bool:
         """
         Performs a full upload sync cycle by calling in order:
 
@@ -3464,21 +3487,30 @@ class SyncEngine:
         Handles updating the local cursor for you. If monitoring for local file events
         was interrupted, call :meth:`upload_local_changes_while_inactive` instead.
 
+        :param on_work_start: Optional zero-arg context manager factory entered only
+            once the cycle has non-empty sync work to execute.
         :returns: Whether any non-empty sync work was executed in this cycle.
         """
-        with self.sync_lock:
+        with self.sync_lock, ExitStack() as stack:
+            def _mark_active() -> None:
+                if on_work_start is not None:
+                    stack.enter_context(on_work_start())
+
             if self.fs_events.events_lost:
+                _mark_active()
                 self._logger.info(SYNCING)
                 self._reconcile_after_events_lost()
                 return True
             did_work = False
             if self._pending_excluded_deletions:
+                _mark_active()
                 self._logger.info(SYNCING)
                 did_work = True
                 self.resume_pending_excluded_deletions()
             changes, cursor = self.list_local_changes()
             if changes:
                 if not did_work:
+                    _mark_active()
                     self._logger.info(SYNCING)
                 did_work = True
                 self.apply_local_changes(changes)
@@ -4566,37 +4598,6 @@ class SyncEngine:
 
         return status
 
-    def _update_index_recursive(self, md: Metadata) -> None:
-        descendants: list[Metadata] = []
-        if isinstance(md, FolderMetadata):
-            descendants = self.client.list_folder(md.path_lower, recursive=True).entries
-
-        known_cased_dirs: dict[str, str] = {}
-        prepared: list[tuple[IndexEntry, tuple[str, os.stat_result] | None]] = []
-        removed: list[str] = []
-
-        items = [md] + sorted(descendants, key=lambda d: d.path_lower.count("/"))
-        for item in items:
-            if isinstance(item, DeletedMetadata):
-                removed.append(item.path_lower)
-            elif isinstance(item, (FileMetadata, FolderMetadata)):
-                prepared.append(
-                    self._prepare_index_entry_from_metadata(
-                        item,
-                        known_cased_dirs=known_cased_dirs,
-                        use_hash_cache=True,
-                    )
-                )
-            else:
-                raise RuntimeError(f"Unknown metadata type: {item}")
-
-        with self._database_access():
-            with self._db.transaction():
-                for rem_path in removed:
-                    self.remove_node_from_index(rem_path)
-                for entry, verified_hash_stat in prepared:
-                    self._write_prepared_index_entry(entry, verified_hash_stat)
-
     def _on_local_file_modified(self, event: SyncEvent) -> SyncStatus:
         """
         Call when a local file is created or modified.
@@ -4835,6 +4836,33 @@ class SyncEngine:
             )
             self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
+
+        # Revalidate before remote deletion: never delete a remote item when an item
+        # with matching type and exact casing still exists locally (or is inaccessible)
+        # unless the path is now excluded by .mignore.
+        if not self._is_mignore_path(event.dbx_path, event.is_directory):
+            path_exists, path_is_dir, perm_err = self._safe_path_status(
+                event.local_path
+            )
+            if perm_err is not None:
+                self._logger.debug(
+                    'Skipping deletion of inaccessible local path "%s"', event.dbx_path
+                )
+                self._thread_cancel.upload_deferred = True
+                return SyncStatus.Skipped
+            if path_exists and path_is_dir == event.is_directory:
+                try:
+                    same_casing = self._exists_with_given_casing(event.local_path)
+                except PermissionError:
+                    self._thread_cancel.upload_deferred = True
+                    return SyncStatus.Skipped
+                if same_casing:
+                    self._logger.debug(
+                        'Skipping stale deletion of "%s": local item still exists',
+                        event.dbx_path,
+                    )
+                    self._thread_cancel.upload_deferred = True
+                    return SyncStatus.Skipped
 
         local_rev = index_entry.rev
 
@@ -5115,13 +5143,13 @@ class SyncEngine:
 
             event = SyncEvent.from_metadata(md, self)
 
-            if event.is_directory:
+            with self.activity.batch() as track:
+                track(event)
+                e = self._create_local_entry(event)
+            success = e.status in (SyncStatus.Done, SyncStatus.Skipped)
+
+            if success and event.is_directory and not event.is_deleted:
                 success = self._get_remote_folder(dbx_path)
-            else:
-                with self.activity.batch() as track:
-                    track(event)
-                    e = self._create_local_entry(event)
-                success = e.status in (SyncStatus.Done, SyncStatus.Skipped)
 
             self._clear_caches()
 
@@ -5157,7 +5185,7 @@ class SyncEngine:
                     ]
                     download_res = self.apply_remote_changes(sync_events)
 
-                    success = all(
+                    success = success and all(
                         e.status in (SyncStatus.Done, SyncStatus.Skipped)
                         for e in download_res
                     )
@@ -7070,50 +7098,57 @@ class SyncEngine:
         without waiting for a disconnect or restart. Prunes errors for items that
         no longer exist (and are not indexed) or are now excluded/mignored.
 
+        Serialized with :attr:`sync_lock` so retry rescans cannot observe a file
+        mid-download conflict-copy move and emit a stale deletion event.
+
         :param include_quota_errors: Whether to consider ``InsufficientSpaceError``
             entries (entries still larger than ``quota_free_bytes`` are always skipped).
         :returns: Number of stored upload errors queued for retry.
         """
-        errors = self.upload_errors
-        if not errors:
-            return 0
+        with self.sync_lock:
+            errors = self.upload_errors
+            if not errors:
+                return 0
 
-        retried = 0
-        for err in errors:
-            if err.type == "InsufficientSpaceError" and not include_quota_errors:
-                continue
-            local_path = err.local_path or self.to_local_path_from_cased(err.dbx_path)
-            if local_path:
-                still_exists, is_dir_local, perm_err = self._safe_path_status(
-                    local_path
+            retried = 0
+            for err in errors:
+                if err.type == "InsufficientSpaceError" and not include_quota_errors:
+                    continue
+                local_path = err.local_path or self.to_local_path_from_cased(
+                    err.dbx_path
                 )
-            else:
-                still_exists, is_dir_local, perm_err = False, False, None
-            if perm_err is not None:
-                # Inaccessible path under a private folder; keep error until readable.
-                continue
-            is_ignored_now = (
-                self.is_excluded_by_user(err.dbx_path_lower)
-                or (bool(local_path) and self.is_excluded(local_path))
-                or self._is_mignore_path(err.dbx_path, is_dir=is_dir_local)
-            )
-            if is_ignored_now or (
-                not still_exists and self.get_index_entry(err.dbx_path_lower) is None
-            ):
-                self.clear_sync_errors_for_path(
-                    err.dbx_path_lower, direction=SyncDirection.Up
+                if local_path:
+                    still_exists, is_dir_local, perm_err = self._safe_path_status(
+                        local_path
+                    )
+                else:
+                    still_exists, is_dir_local, perm_err = False, False, None
+                if perm_err is not None:
+                    # Inaccessible path under a private folder; keep error until readable.
+                    continue
+                is_ignored_now = (
+                    self.is_excluded_by_user(err.dbx_path_lower)
+                    or (bool(local_path) and self.is_excluded(local_path))
+                    or self._is_mignore_path(err.dbx_path, is_dir=is_dir_local)
                 )
-                continue
-
-            if err.type == "InsufficientSpaceError":
-                exceeds_quota, _ = self._file_exceeds_quota_limit(local_path)
-                if exceeds_quota:
+                if is_ignored_now or (
+                    not still_exists
+                    and self.get_index_entry(err.dbx_path_lower) is None
+                ):
+                    self.clear_sync_errors_for_path(
+                        err.dbx_path_lower, direction=SyncDirection.Up
+                    )
                     continue
 
-            self.rescan(local_path)
-            retried += 1
+                if err.type == "InsufficientSpaceError":
+                    exceeds_quota, _ = self._file_exceeds_quota_limit(local_path)
+                    if exceeds_quota:
+                        continue
 
-        return retried
+                self.rescan(local_path)
+                retried += 1
+
+            return retried
 
     def rescan(self, local_path: str | bytes) -> None:
         """
