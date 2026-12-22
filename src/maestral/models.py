@@ -113,6 +113,9 @@ class SyncEvent(Model):
 
     __tablename__ = "history"
 
+    # In-memory only. A replayed deletion must never inherit cleanup permission.
+    is_mignore_cleanup: bool = False
+
     id = Column(SqlInt(), primary_key=True)
     """A unique identifier of the SyncEvent."""
 

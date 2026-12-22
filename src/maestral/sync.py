@@ -3022,11 +3022,13 @@ class SyncEngine:
             self._logger.info("Indexing local changes...")
 
             unreadable_dirs_lower: set[str] = set()
+            cleanup_paths: set[str] = set()
             try:
                 events, local_cursor = self._get_local_changes_while_inactive(
                     retry_paths_lower=failed_upload_paths_lower,
                     unreadable_dirs_lower=unreadable_dirs_lower,
                     remove_ignored=remove_ignored,
+                    cleanup_paths=cleanup_paths,
                 )
             except OSError as err:
                 if err.filename == self.dropbox_path:
@@ -3038,6 +3040,13 @@ class SyncEngine:
 
             sync_events = self._sync_events_from_fs_events(events)
             del events
+
+            # Event coalescing can replace raw events. Mark only the resulting
+            # deletions that the startup scan requested for existing local items.
+            if cleanup_paths:
+                for event in sync_events:
+                    if event.is_deleted and event.local_path in cleanup_paths:
+                        event.is_mignore_cleanup = True
 
             if len(sync_events) > 0:
                 self.apply_local_changes(sync_events)
@@ -3254,6 +3263,7 @@ class SyncEngine:
         unreadable_dirs_lower: set[str] | None = None,
         *,
         remove_ignored: bool = True,
+        cleanup_paths: set[str] | None = None,
     ) -> tuple[list[FileSystemEvent], float]:
         """
         Retrieves all local changes since the last sync by performing a full scan of the
@@ -3270,6 +3280,8 @@ class SyncEngine:
             that must be retried regardless of mtime vs ``local_cursor``.
         :param unreadable_dirs_lower: Optional output set populated with normalized
             Dropbox paths of unreadable subtrees encountered during the walk.
+        :param cleanup_paths: Optional output set of existing local paths marked
+            for remote removal by startup ignore rules.
         :returns: Tuple containing local file system events and a cursor / timestamp
             for the changes.
         """
@@ -3404,6 +3416,8 @@ class SyncEngine:
                 continue
 
             if is_mignore or not exists_or_unicode_equiv:
+                if is_mignore and exists_or_unicode_equiv and cleanup_paths is not None:
+                    cleanup_paths.add(local_path_indexed)
                 if entry.is_directory:
                     event = DirDeletedEvent(local_path_indexed)
                 else:
@@ -4782,6 +4796,30 @@ class SyncEngine:
 
         return status
 
+    def _local_deletion_still_valid(self, event: SyncEvent) -> bool:
+        """Reject stale deletions, even if a live ignore rule now matches."""
+        path_exists, path_is_dir, perm_err = self._safe_path_status(event.local_path)
+        if perm_err is not None:
+            self._logger.debug(
+                'Skipping deletion of inaccessible local path "%s"', event.dbx_path
+            )
+            return False
+        if not path_exists or path_is_dir != event.is_directory:
+            return True
+        if event.is_mignore_cleanup and self._is_mignore_path(
+            event.dbx_path, event.is_directory
+        ):
+            return True
+        try:
+            if not self._exists_with_given_casing(event.local_path):
+                return True
+        except PermissionError:
+            return False
+        self._logger.debug(
+            'Skipping stale deletion of "%s": local item still exists', event.dbx_path
+        )
+        return False
+
     def _on_local_deleted(self, event: SyncEvent) -> SyncStatus:
         """
         Call when a local item is deleted. We try not to delete remote items which have
@@ -4845,29 +4883,9 @@ class SyncEngine:
             self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
 
-        # Even intentional .mignore cleanup must stop if access was lost since
-        # the scan. For normal deletions, also check for a recreated local item.
-        path_exists, path_is_dir, perm_err = self._safe_path_status(event.local_path)
-        if perm_err is not None:
-            self._logger.debug(
-                'Skipping deletion of inaccessible local path "%s"', event.dbx_path
-            )
+        if not self._local_deletion_still_valid(event):
             self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
-        if not self._is_mignore_path(event.dbx_path, event.is_directory):
-            if path_exists and path_is_dir == event.is_directory:
-                try:
-                    same_casing = self._exists_with_given_casing(event.local_path)
-                except PermissionError:
-                    self._thread_cancel.upload_deferred = True
-                    return SyncStatus.Skipped
-                if same_casing:
-                    self._logger.debug(
-                        'Skipping stale deletion of "%s": local item still exists',
-                        event.dbx_path,
-                    )
-                    self._thread_cancel.upload_deferred = True
-                    return SyncStatus.Skipped
 
         local_rev = index_entry.rev
 
@@ -4986,6 +5004,12 @@ class SyncEngine:
 
         if self._is_cancelled():
             raise CancelledError("Sync cancelled")
+
+        # Metadata or a recursive folder listing can take long enough for the
+        # item to reappear or become inaccessible while waiting for Dropbox.
+        if not self._local_deletion_still_valid(event):
+            self._thread_cancel.upload_deferred = True
+            return SyncStatus.Skipped
 
         try:
             # Will only perform delete if Dropbox remote rev matches `local_rev`.

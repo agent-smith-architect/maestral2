@@ -15,6 +15,7 @@ import pytest
 from dropbox import exceptions as dbx_exceptions
 from dropbox import files as dbx_files
 from watchdog.events import (
+    DirDeletedEvent,
     FileCreatedEvent,
     FileDeletedEvent,
     FileModifiedEvent,
@@ -438,6 +439,64 @@ def test_download_skip_and_repeated_tombstone_preserve_upload_errors(
     assert sync._create_local_entry(child_del).status is SyncStatus.Conflict
     assert child.exists()
     assert len(sync.sync_errors_for_path("/proj/draft.bin", direction=SyncDirection.Up)) == 1
+
+
+@pytest.mark.parametrize("kind", [ItemType.File, ItemType.Folder])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "watcher", "live_scan", "startup_missing", "during_lookup",
+        "startup_cleanup", "rule_removed", "gone",
+    ],
+)
+def test_deleting_tracked_item_after_mignore_change(
+    sync: SyncEngine, kind: ItemType, scenario: str
+) -> None:
+    """Only deliberate startup cleanup may remove a still-present ignored item."""
+    target = Path(sync.dropbox_path) / "tracked"
+    folder = kind is ItemType.Folder
+    create = target.mkdir if folder else target.touch
+    entry = _make_index_entry("/tracked", item_type=kind)
+    sync._index_table.save(entry)
+    Path(sync.mignore_path).write_text("tracked\n")
+    sync.load_mignore_file()
+
+    if scenario in ("startup_cleanup", "rule_removed"):
+        create()
+    if scenario in ("live_scan", "startup_missing", "startup_cleanup", "rule_removed"):
+        with patch.object(sync, "apply_local_changes") as apply:
+            sync.upload_local_changes_while_inactive(remove_ignored=scenario != "live_scan")
+        events = [e for e in apply.call_args.args[0] if e.dbx_path == "/tracked"]
+    else:
+        deleted = DirDeletedEvent if folder else FileDeletedEvent
+        events = sync._sync_events_from_fs_events([deleted(str(target))])
+    assert len(events) == 1 and events[0].is_deleted
+
+    if scenario in ("watcher", "live_scan", "startup_missing"):
+        create()
+
+    def lookup(*args: Any, **kwargs: Any) -> Mock:
+        if scenario == "during_lookup":
+            create()
+        elif scenario == "rule_removed":
+            Path(sync.mignore_path).write_text("")
+            sync.load_mignore_file()
+        return Mock(spec=core.FolderMetadata if folder else core.FileMetadata, id=entry.dbx_id)
+
+    with (
+        patch.object(sync.client, "get_metadata", side_effect=lookup),
+        patch.object(sync.client, "list_folder_iterator", return_value=iter(())),
+        patch.object(sync.client, "remove") as remove,
+    ):
+        sync.apply_local_changes(events)
+
+    if scenario in ("startup_cleanup", "gone"):
+        remove.assert_called_once_with("/tracked", parent_rev=None if folder else entry.rev)
+        assert sync.get_index_entry("/tracked") is None
+    else:
+        remove.assert_not_called()
+        assert sync.get_index_entry("/tracked") is not None
+    assert target.exists() == (scenario != "gone")
 
 
 def test_folder_deletion_skips_replacement_id_and_non_downloadable_child(
