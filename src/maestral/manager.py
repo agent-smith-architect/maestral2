@@ -71,6 +71,7 @@ _IDLE_ROOT_CHECK_INTERVAL = 5 * 60  # seconds
 _SYNC_ERROR_RETRY_INITIAL = 60.0  # seconds
 _SYNC_ERROR_RETRY_MAX = 60.0 * 60.0  # seconds
 _HEALTHY_CONNECTION_CHECK_INTERVAL = 60  # seconds
+_FALLBACK_RESCAN_INTERVAL = 24 * 60 * 60.0  # seconds
 
 
 P = ParamSpec("P")
@@ -1594,6 +1595,17 @@ class SyncManager:
 
         _free_memory()
 
+    def _maybe_run_fallback_rescan(self) -> bool:
+        """Runs a full local consistency scan if none has completed in 24 hours."""
+        last_scan = self.sync.last_full_local_scan_mono
+        if last_scan <= 0.0:
+            return False
+        if time.monotonic() - last_scan < _FALLBACK_RESCAN_INTERVAL:
+            return False
+        self._logger.info("Running periodic 24-hour local consistency scan")
+        self.sync.upload_local_changes_while_inactive()
+        return True
+
     def upload_worker(
         self,
         running: Event,
@@ -1624,6 +1636,10 @@ class SyncManager:
                     next_retry_at, retry_backoff = self._maybe_retry_upload_errors(
                         next_retry_at, retry_backoff
                     )
+                    if self._maybe_run_fallback_rescan():
+                        if not self._is_current_generation(gen, running):
+                            return
+                        self._logger.info(IDLE)
                     has_changes = self.sync.wait_for_local_changes()
 
                     if not self._is_current_generation(gen, running):

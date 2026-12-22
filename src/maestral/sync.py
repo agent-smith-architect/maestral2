@@ -766,6 +766,7 @@ class SyncEngine:
             "You do not have enough space on Dropbox to move or copy the files."
         )
         self._last_cursor_save_mono = 0.0
+        self._last_full_local_scan_mono = 0.0
 
         # Initialize SQLite database.
         self._db_path = get_data_path("maestral", f"{self.config_name}.db")
@@ -2691,49 +2692,87 @@ class SyncEngine:
 
                     self._index_table.update(entry)
 
-    def update_index_from_dbx_metadata(self, md: Metadata) -> None:
+    def _prepare_index_entry_from_metadata(
+        self,
+        md: FileMetadata | FolderMetadata,
+        *,
+        known_cased_dirs: dict[str, str] | None = None,
+        use_hash_cache: bool = False,
+    ) -> tuple[IndexEntry, tuple[str, os.stat_result] | None]:
         """
-        Updates the local index from Dropbox metadata.
-
-        :param md: Dropbox metadata.
+        Resolves canonical casing and verifies local file content hash/timestamps
+        **outside** the SQLite database lock so large files or network case lookups
+        never block concurrent status/UI database reads.
         """
-        with self._database_access():
-            if isinstance(md, DeletedMetadata):
-                return self.remove_node_from_index(md.path_lower)
+        if isinstance(md, FileMetadata):
+            rev = md.rev
+            hash_str = md.content_hash
+            item_type = ItemType.File
+            symlink_target = md.symlink_target
+            md_id = md.id
+        elif isinstance(md, FolderMetadata):
+            rev = "folder"
+            hash_str = "folder"
+            item_type = ItemType.Folder
+            symlink_target = None
+            md_id = md.id
+        else:
+            raise RuntimeError(f"Unknown metadata type: {md}")
 
-            if isinstance(md, FileMetadata):
-                rev = md.rev
-                hash_str = md.content_hash
-                item_type = ItemType.File
-                symlink_target = md.symlink_target
-                md_id = md.id
-            elif isinstance(md, FolderMetadata):
-                rev = "folder"
-                hash_str = "folder"
-                item_type = ItemType.Folder
-                symlink_target = None
-                md_id = md.id
-            else:
-                raise RuntimeError(f"Unknown metadata type: {md}")
-
-            # Construct correct display path from ancestors.
+        # Construct correct display path from ancestors without holding _db_lock.
+        dbx_path_cased: str | None = None
+        if known_cased_dirs is not None:
+            parent_lower = osp.dirname(md.path_lower)
+            if parent_lower in known_cased_dirs:
+                dbx_path_cased = osp.join(
+                    known_cased_dirs[parent_lower], osp.basename(md.path_display)
+                )
+        if dbx_path_cased is None:
             dbx_path_cased = self.correct_case(md.path_display)
 
-            # Establish a verified per-file last_sync timestamp whenever the local
-            # file currently matches the uploaded/indexed content or symlink target.
-            last_sync: float | None = None
-            verified_hash_stat: tuple[str, os.stat_result] | None = None
-            if isinstance(md, FileMetadata) and self.dropbox_path:
-                local_path = self.to_local_path_from_cased(dbx_path_cased)
-                try:
-                    st = os.lstat(local_path)
-                except OSError:
-                    st = None
-                if st is not None and not S_ISDIR(st.st_mode):
-                    if S_ISLNK(st.st_mode):
-                        if get_symlink_target(local_path) == symlink_target:
+        if isinstance(md, FolderMetadata) and known_cased_dirs is not None:
+            known_cased_dirs[md.path_lower] = dbx_path_cased
+
+        # Establish a verified per-file last_sync timestamp whenever the local
+        # file currently matches the uploaded/indexed content or symlink target.
+        last_sync: float | None = None
+        verified_hash_stat: tuple[str, os.stat_result] | None = None
+        if isinstance(md, FileMetadata) and self.dropbox_path:
+            local_path = self.to_local_path_from_cased(dbx_path_cased)
+            try:
+                st = os.lstat(local_path)
+            except OSError:
+                st = None
+            if st is not None and not S_ISDIR(st.st_mode):
+                if S_ISLNK(st.st_mode):
+                    if get_symlink_target(local_path) == symlink_target:
+                        last_sync = st.st_ctime
+                elif symlink_target is None and hash_str is not None:
+                    matched_cached = False
+                    if use_hash_cache:
+                        with self._database_access():
+                            cached_row = self._hash_table.get(st.st_ino)
+                        if (
+                            cached_row is not None
+                            and cached_row.hash_str == hash_str
+                            and (
+                                cached_row.device,
+                                cached_row.size,
+                                cached_row.mtime_ns,
+                                cached_row.ctime_ns,
+                            )
+                            == (
+                                st.st_dev,
+                                st.st_size,
+                                st.st_mtime_ns,
+                                st.st_ctime_ns,
+                            )
+                        ):
                             last_sync = st.st_ctime
-                    elif symlink_target is None and hash_str is not None:
+                            verified_hash_stat = (local_path, st)
+                            matched_cached = True
+
+                    if not matched_cached:
                         try:
                             live_hash, hashed_stat = content_hash_with_stat(local_path)
                         except OSError:
@@ -2759,31 +2798,51 @@ class SyncEngine:
                             last_sync = hashed_stat.st_ctime
                             verified_hash_stat = (local_path, hashed_stat)
 
-            # Update existing entry or create new entry.
-            entry = IndexEntry(
-                dbx_path_cased=dbx_path_cased,
-                dbx_path_lower=md.path_lower,
-                dbx_id=md_id,
-                item_type=item_type,
-                last_sync=last_sync,
-                rev=rev,
-                content_hash=hash_str,
-                symlink_target=symlink_target,
+        entry = IndexEntry(
+            dbx_path_cased=dbx_path_cased,
+            dbx_path_lower=md.path_lower,
+            dbx_id=md_id,
+            item_type=item_type,
+            last_sync=last_sync,
+            rev=rev,
+            content_hash=hash_str,
+            symlink_target=symlink_target,
+        )
+        return entry, verified_hash_stat
+
+    def _write_prepared_index_entry(
+        self,
+        entry: IndexEntry,
+        verified_hash_stat: tuple[str, os.stat_result] | None,
+    ) -> None:
+        self._index_table.update(entry)
+        if verified_hash_stat is not None and entry.content_hash is not None:
+            v_path, v_stat = verified_hash_stat
+            self._save_local_hash(
+                v_stat.st_ino,
+                v_path,
+                entry.content_hash,
+                v_stat.st_mtime,
+                device=v_stat.st_dev,
+                size=v_stat.st_size,
+                mtime_ns=v_stat.st_mtime_ns,
+                ctime_ns=v_stat.st_ctime_ns,
             )
 
-            self._index_table.update(entry)
-            if verified_hash_stat is not None and hash_str is not None:
-                v_path, v_stat = verified_hash_stat
-                self._save_local_hash(
-                    v_stat.st_ino,
-                    v_path,
-                    hash_str,
-                    v_stat.st_mtime,
-                    device=v_stat.st_dev,
-                    size=v_stat.st_size,
-                    mtime_ns=v_stat.st_mtime_ns,
-                    ctime_ns=v_stat.st_ctime_ns,
-                )
+    def update_index_from_dbx_metadata(self, md: Metadata) -> None:
+        """
+        Updates the local index from Dropbox metadata.
+
+        :param md: Dropbox metadata.
+        """
+        if isinstance(md, DeletedMetadata):
+            return self.remove_node_from_index(md.path_lower)
+        if not isinstance(md, (FileMetadata, FolderMetadata)):
+            raise RuntimeError(f"Unknown metadata type: {md}")
+
+        entry, verified_hash_stat = self._prepare_index_entry_from_metadata(md)
+        with self._database_access():
+            self._write_prepared_index_entry(entry, verified_hash_stat)
 
     def remove_node_from_index(self, dbx_path_lower: str) -> None:
         """
@@ -3480,6 +3539,11 @@ class SyncEngine:
         if was_paused:
             self._logger.info("Dropbox storage space available; resuming file uploads")
 
+    @property
+    def last_full_local_scan_mono(self) -> float:
+        """Monotonic timestamp of the most recent completed full local scan."""
+        return self._last_full_local_scan_mono
+
     def busy(self) -> bool:
         """
         Checks if we are currently syncing.
@@ -3840,6 +3904,7 @@ class SyncEngine:
             if not self.fs_events.events_lost:
                 self.local_cursor = local_cursor
 
+            self._last_full_local_scan_mono = time.monotonic()
             self._clear_caches()
 
     def _has_untracked_file_replacement(
@@ -5174,14 +5239,50 @@ class SyncEngine:
         if durable_dst_retries:
             self._pending_uploads.update(durable_dst_retries)
 
+        # Prepare all index entries (casing + hash verification) OUTSIDE _db_lock so
+        # moving large folders never blocks concurrent status/UI database reads.
+        known_cased_dirs: dict[str, str] = {}
+        prepared_entries: list[
+            tuple[IndexEntry, tuple[str, os.stat_result] | None]
+        ] = []
+        removed_descendants: list[str] = []
+
+        if isinstance(md_to_new, (FileMetadata, FolderMetadata)):
+            prepared_entries.append(
+                self._prepare_index_entry_from_metadata(
+                    md_to_new,
+                    known_cased_dirs=known_cased_dirs,
+                    use_hash_cache=True,
+                )
+            )
+        elif isinstance(md_to_new, DeletedMetadata):
+            removed_descendants.append(md_to_new.path_lower)
+        else:
+            raise RuntimeError(f"Unknown metadata type: {md_to_new}")
+
+        for desc in sorted(descendants, key=lambda d: d.path_lower.count("/")):
+            if isinstance(desc, DeletedMetadata):
+                removed_descendants.append(desc.path_lower)
+            elif isinstance(desc, (FileMetadata, FolderMetadata)):
+                prepared_entries.append(
+                    self._prepare_index_entry_from_metadata(
+                        desc,
+                        known_cased_dirs=known_cased_dirs,
+                        use_hash_cache=True,
+                    )
+                )
+            else:
+                raise RuntimeError(f"Unknown metadata type: {desc}")
+
         with self._database_access():
             with self._db.transaction():
                 self.remove_node_from_index(event.dbx_path_from_lower)
                 if conflicted:
                     self.remove_node_from_index(event.dbx_path_lower)
-                self.update_index_from_dbx_metadata(md_to_new)
-                for desc in descendants:
-                    self.update_index_from_dbx_metadata(desc)
+                for rem_path in removed_descendants:
+                    self.remove_node_from_index(rem_path)
+                for entry, verified_hash_stat in prepared_entries:
+                    self._write_prepared_index_entry(entry, verified_hash_stat)
                 self._apply_pending_error_remap_in_tx(
                     event,
                     src_errors,
@@ -5210,11 +5311,31 @@ class SyncEngine:
         if isinstance(md, FolderMetadata):
             descendants = self.client.list_folder(md.path_lower, recursive=True).entries
 
+        known_cased_dirs: dict[str, str] = {}
+        prepared: list[tuple[IndexEntry, tuple[str, os.stat_result] | None]] = []
+        removed: list[str] = []
+
+        items = [md] + sorted(descendants, key=lambda d: d.path_lower.count("/"))
+        for item in items:
+            if isinstance(item, DeletedMetadata):
+                removed.append(item.path_lower)
+            elif isinstance(item, (FileMetadata, FolderMetadata)):
+                prepared.append(
+                    self._prepare_index_entry_from_metadata(
+                        item,
+                        known_cased_dirs=known_cased_dirs,
+                        use_hash_cache=True,
+                    )
+                )
+            else:
+                raise RuntimeError(f"Unknown metadata type: {item}")
+
         with self._database_access():
             with self._db.transaction():
-                self.update_index_from_dbx_metadata(md)
-                for desc in descendants:
-                    self.update_index_from_dbx_metadata(desc)
+                for rem_path in removed:
+                    self.remove_node_from_index(rem_path)
+                for entry, verified_hash_stat in prepared:
+                    self._write_prepared_index_entry(entry, verified_hash_stat)
 
     def _on_local_file_modified(self, event: SyncEvent) -> SyncStatus:
         """
