@@ -82,6 +82,7 @@ from .logging import (
     CachedHandler,
     scoped_logger,
     setup_logging,
+    unregister_watchdog_warning_sink,
 )
 from .manager import SyncManager
 from .models import SyncErrorEntry, SyncEvent, SyncStatus
@@ -2117,6 +2118,7 @@ class Maestral:
         )
 
     def _close_root_log_handlers(self) -> None:
+        unregister_watchdog_warning_sink(self.config_name)
         for handler in list(self._root_logger.handlers):
             self._root_logger.removeHandler(handler)
             handler.close()

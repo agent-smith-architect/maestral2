@@ -95,6 +95,7 @@ from .exceptions import (
     DataChangedError,
     FileConflictError,
     FolderConflictError,
+    InsufficientSpaceError,
     InvalidDbidError,
     IsAFolderError,
     MaestralApiError,
@@ -758,6 +759,11 @@ class SyncEngine:
 
         # Data structures for user information.
         self.activity = ActivityTree()
+        self._quota_lock = threading.Lock()
+        self._upload_quota_paused = False
+        self._upload_quota_message = (
+            "You do not have enough space on Dropbox to move or copy the files."
+        )
 
         # Initialize SQLite database.
         self._db_path = get_data_path("maestral", f"{self.config_name}.db")
@@ -3444,6 +3450,33 @@ class SyncEngine:
                 "Timed out waiting %.1fs for active sync cycle to abort", timeout
             )
 
+    @property
+    def upload_quota_paused(self) -> bool:
+        """Whether file content uploads are paused due to Dropbox storage quota."""
+        with self._quota_lock:
+            return self._upload_quota_paused
+
+    def pause_uploads_for_quota(self, message: str | None = None) -> None:
+        """Pauses file content uploads after a remote Dropbox quota error."""
+        with self._quota_lock:
+            first_pause = not self._upload_quota_paused
+            self._upload_quota_paused = True
+            if message:
+                self._upload_quota_message = message
+        if first_pause:
+            self._logger.warning(
+                "Dropbox storage quota reached; pausing file uploads until space is "
+                "available (deletions continue)"
+            )
+
+    def clear_upload_quota_pause(self) -> None:
+        """Resumes file content uploads after Dropbox storage quota recovers."""
+        with self._quota_lock:
+            was_paused = self._upload_quota_paused
+            self._upload_quota_paused = False
+        if was_paused:
+            self._logger.info("Dropbox storage space available; resuming file uploads")
+
     def busy(self) -> bool:
         """
         Checks if we are currently syncing.
@@ -3480,8 +3513,14 @@ class SyncEngine:
             raise ValueError("Sync error has an unknown path")
 
         printable_file_name = sanitize_string(osp.basename(err.dbx_path))
+        detail = f"{err.title}: {err.message}" if err.message else err.title
 
-        self._logger.info("Could not sync %s", printable_file_name, exc_info=True)
+        # Log a single concise WARNING line; keep full tracebacks at DEBUG.
+        # Do NOT log at ERROR with exc_info (Maestral.fatal_errors harvests those).
+        self._logger.warning("Could not sync %s (%s)", printable_file_name, detail)
+        self._logger.debug(
+            "Sync error traceback for %s", printable_file_name, exc_info=True
+        )
 
         def callback() -> None:
             if err.local_path:
@@ -4703,6 +4742,12 @@ class SyncEngine:
             event.status = status
 
         except SyncError as err:
+            if (
+                isinstance(err, InsufficientSpaceError)
+                and event.is_file
+                and (event.is_added or event.is_changed)
+            ):
+                self.pause_uploads_for_quota(err.message)
             self._handle_sync_error(err, direction=SyncDirection.Up)
             event.status = SyncStatus.Failed
         else:
@@ -5093,6 +5138,16 @@ class SyncEngine:
             return SyncStatus.Conflict
         if self._handle_normalization_conflict(event):
             return SyncStatus.Conflict
+
+        if self.upload_quota_paused:
+            with self._quota_lock:
+                quota_msg = self._upload_quota_message
+            raise InsufficientSpaceError(
+                "Could not upload file",
+                quota_msg,
+                dbx_path=event.dbx_path,
+                local_path=event.local_path,
+            )
 
         self._wait_for_creation(
             event.local_path, cancel_event=self._active_cancel_event()

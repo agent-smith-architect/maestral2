@@ -34,7 +34,7 @@ from .constants import (
     PAUSED,
     SYNCING,
 )
-from .core import TeamRootInfo, UserRootInfo
+from .core import PersonalSpaceUsage, TeamRootInfo, UserRootInfo
 from .errorhandling import os_to_maestral_error
 from .exceptions import (
     CancelledError,
@@ -342,6 +342,7 @@ class SyncManager:
                     return
 
         self._worker_threads = workers
+        self.sync.clear_upload_quota_pause()
         self.running.set()
         self.autostart.set()
 
@@ -1443,7 +1444,7 @@ class SyncManager:
 
                         if not self._is_current_generation(gen, running):
                             return
-                        self.sync.client.get_space_usage()
+                        self._refresh_space_usage()
 
                         if not self._is_current_generation(gen, running):
                             return
@@ -1451,9 +1452,42 @@ class SyncManager:
 
         _free_memory()
 
+    @staticmethod
+    def _has_available_quota(usage: PersonalSpaceUsage) -> bool:
+        if usage.team_usage is not None and usage.team_usage.allocated > 0:
+            if usage.team_usage.used >= usage.team_usage.allocated:
+                return False
+        if usage.allocated > 0:
+            return usage.used < usage.allocated
+        return True
+
+    def _refresh_space_usage(self) -> PersonalSpaceUsage | None:
+        """Refreshes cached quota display without aborting sync on transient errors."""
+        try:
+            usage = self.sync.client.get_space_usage()
+        except (DropboxConnectionError, DropboxServerError) as err:
+            self._logger.debug("Could not refresh space usage: %s", err)
+            return None
+        if self.sync.upload_quota_paused and self._has_available_quota(usage):
+            self.sync.clear_upload_quota_pause()
+        return usage
+
     def _maybe_retry_upload_errors(
         self, next_retry_at: float | None, backoff: float
     ) -> tuple[float | None, float]:
+        if self.sync.upload_quota_paused:
+            now = time.monotonic()
+            if next_retry_at is None:
+                return now + backoff, backoff
+            if now >= next_retry_at:
+                usage = self._refresh_space_usage()
+                if usage is not None and not self.sync.upload_quota_paused:
+                    self.sync.queue_upload_error_retries()
+                    return now + _SYNC_ERROR_RETRY_INITIAL, _SYNC_ERROR_RETRY_INITIAL
+                next_backoff = min(backoff * 2, _SYNC_ERROR_RETRY_MAX)
+                return now + next_backoff, next_backoff
+            return next_retry_at, backoff
+
         if not self.sync.upload_errors:
             return None, _SYNC_ERROR_RETRY_INITIAL
 
@@ -1635,7 +1669,7 @@ class SyncManager:
                     # Reload mignore rules.
                     self.sync.load_mignore_file()
 
-                    self.sync.client.get_space_usage()
+                    self._refresh_space_usage()
 
                     if not self._is_current_generation(gen, running):
                         startup_completed.set()
@@ -1719,7 +1753,7 @@ class SyncManager:
         except CancelledError:
             # Shutdown will be handled externally.
             running.clear()
-        except (DropboxConnectionError, DropboxServerError):
+        except (DropboxConnectionError, DropboxServerError) as err:
             if (
                 self._stop_internal(
                     expected_generation=gen,
@@ -1731,6 +1765,18 @@ class SyncManager:
             ):
                 self._logger.debug("Ignoring connection error from obsolete worker")
                 return
+            cause = err.__cause__ or err.__context__
+            cause_detail = (
+                f"{type(cause).__name__}: {cause}"
+                if cause is not None
+                else (err.message or err.title)
+            )
+            self._logger.info(
+                "Connection interrupted in %s (%s: %s)",
+                current_thread().name,
+                type(err).__name__,
+                cause_detail,
+            )
             self._logger.debug("Connection error", exc_info=True)
             self._logger.info(DISCONNECTED)
             self._logger.info(CONNECTING)
