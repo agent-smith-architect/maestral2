@@ -268,3 +268,17 @@ def test_performance(sync: SyncEngine, benchmark) -> None:
     cleaned_events = benchmark(sync._clean_local_events, file_events)
 
     assert cleaned_events == res
+
+
+def test_clean_local_events_pure_returns_rescan_paths_without_side_effects(sync):
+    from unittest import mock
+
+    path = sync.dropbox_path + "/transient.txt"
+    with mock.patch.object(sync, "rescan") as rescan_spy:
+        cleaned, rescan_paths = sync._clean_local_events_pure(
+            [FileCreatedEvent(path), FileDeletedEvent(path)]
+        )
+
+    assert cleaned == []
+    assert rescan_paths == [path]
+    rescan_spy.assert_not_called()

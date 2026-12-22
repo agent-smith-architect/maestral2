@@ -1845,13 +1845,13 @@ class Maestral:
                         dirs_exist_ok=True,
                         ignore=_ignore_special_files,
                     )
-                    self.sync._verify_cross_fs_copy(old_path, tmp_dest)
+                    self.sync.relocation.verify_cross_fs_copy(old_path, tmp_dest)
                     tmp_dest_identity = get_inode_identity(tmp_dest, os.lstat(tmp_dest))
                     # Detach old_path -> old_stage and publish tmp_dest -> new_path
                     # atomically without overwriting any existing destination.
                     rename_noreplace(old_path, old_stage)
                     try:
-                        self.sync._verify_cross_fs_copy(old_stage, tmp_dest)
+                        self.sync.relocation.verify_cross_fs_copy(old_stage, tmp_dest)
                         rename_noreplace(tmp_dest, new_path)
                     except Exception:
                         try:
@@ -1864,7 +1864,9 @@ class Maestral:
                     if (
                         osp.isdir(old_path)
                         and not osp.exists(old_stage)
-                        and self.sync._dir_matches_identity(old_path, old_identity)
+                        and self.sync.relocation.dir_matches_identity(
+                            old_path, old_identity
+                        )
                     ):
                         self.sync.clear_relocation_journal()
                     raise
@@ -1877,9 +1879,9 @@ class Maestral:
                     expected_new_identity=tmp_dest_identity,
                     old_stage=old_stage,
                 )
-                if not self.sync._dir_matches_identity(
+                if not self.sync.relocation.dir_matches_identity(
                     new_path, tmp_dest_identity
-                ) or not self.sync._relocation_dest_covers_indexed_stage(
+                ) or not self.sync.relocation.dest_covers_indexed_stage(
                     old_stage, new_path
                 ):
                     raise MaestralApiError(
@@ -1891,11 +1893,11 @@ class Maestral:
                 source_cleared = self.sync._remove_verified_relocation_source(
                     old_stage, new_path
                 )
-                if not self.sync._dir_matches_identity(
+                if not self.sync.relocation.dir_matches_identity(
                     new_path, tmp_dest_identity
                 ) or (
                     not source_cleared
-                    and not self.sync._relocation_dest_covers_indexed_stage(
+                    and not self.sync.relocation.dest_covers_indexed_stage(
                         old_stage, new_path
                     )
                 ):
@@ -1924,13 +1926,15 @@ class Maestral:
                         self.sync.clear_relocation_journal()
                         _move_cross_fs()
                     else:
-                        if osp.isdir(old_path) and self.sync._dir_matches_identity(
+                        if osp.isdir(old_path) and self.sync.relocation.dir_matches_identity(
                             old_path, old_identity
                         ):
                             self.sync.clear_relocation_journal()
                         raise
                 else:
-                    if not self.sync._dir_matches_identity(new_path, old_identity):
+                    if not self.sync.relocation.dir_matches_identity(
+                        new_path, old_identity
+                    ):
                         raise MaestralApiError(
                             "Dropbox destination changed during move",
                             f'Destination "{new_path}" was replaced immediately after '

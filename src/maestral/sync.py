@@ -30,28 +30,21 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 from pprint import pformat
-from queue import Empty, Queue
+from queue import Empty
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import NamedTemporaryFile
-from threading import Condition, Event, RLock, current_thread
+from threading import Event, RLock, current_thread
 from typing import (
     Any,
     ParamSpec,
-    TypeGuard,
     TypeVar,
     cast,
-    overload,
 )
 
 # external imports
 import click
-import watchdog.events as _watchdog_events
 from pathspec import PathSpec
 from watchdog.events import (
-    EVENT_TYPE_CREATED,
-    EVENT_TYPE_DELETED,
-    EVENT_TYPE_MODIFIED,
-    EVENT_TYPE_MOVED,
     DirCreatedEvent,
     DirDeletedEvent,
     DirModifiedEvent,
@@ -61,7 +54,6 @@ from watchdog.events import (
     FileModifiedEvent,
     FileMovedEvent,
     FileSystemEvent,
-    FileSystemEventHandler,
     FileSystemMovedEvent,
 )
 
@@ -99,7 +91,6 @@ from .exceptions import (
     InsufficientSpaceError,
     InvalidDbidError,
     IsAFolderError,
-    MaestralApiError,
     NoDropboxDirError,
     NotAFolderError,
     NotFoundError,
@@ -117,6 +108,16 @@ from .models import (
     SyncEvent,
     SyncStatus,
 )
+from .relocation import RelocationManager
+from .sync_events import (
+    ActivityNode,
+    ActivityTree,
+    FSEventHandler,
+    is_created,
+    is_deleted,
+    is_moved,
+    split_moved_event,
+)
 from .utils import exc_info_tuple, removeprefix, sanitize_string
 from .utils.appdirs import get_data_path
 from .utils.caches import LRUCache
@@ -129,10 +130,8 @@ from .utils.path import (
     exists,
     generate_cc_name,
     get_existing_equivalent_paths,
-    get_inode_identity,
     get_symlink_target,
     getsize,
-    inode_identity_matches,
     is_child,
     is_equal_or_child,
     is_fs_case_sensitive,
@@ -153,6 +152,7 @@ __all__ = [
     "Conflict",
     "SyncDirection",
     "FSEventHandler",
+    "RelocationManager",
     "SyncEngine",
     "ActivityNode",
     "ActivityTree",
@@ -180,467 +180,6 @@ class Conflict(enum.Enum):
     Identical = "identical"
     LocalNewerOrIdentical = "local newer or identical"
 
-
-class _Ignore:
-    def __init__(
-        self,
-        event: FileSystemEvent,
-        start_time: float,
-        ttl: float | None,
-        recursive: bool,
-    ) -> None:
-        self.event = event
-        self.start_time = start_time
-        self.ttl = ttl
-        self.recursive = recursive
-
-    def __repr__(self) -> str:
-        return (
-            f"<{self.__class__.__name__}(event={self.event}, "
-            f"recursive={self.recursive}, ttl={self.ttl})>"
-        )
-
-
-class FSEventHandler(FileSystemEventHandler):
-    """A local file event handler
-
-    Handles captured file events and adds them to :class:`SyncEngine`'s file event queue
-    to be uploaded by :meth:`upload_worker`. This acts as a translation layer between
-    :class:`watchdog.Observer` and :class:`SyncEngine`.
-
-    White lists of event types to handle are supplied as ``file_event_types`` and
-    ``dir_event_types``. This is for forward compatibility as additional event types
-    may be added to watchdog in the future.
-
-    :param file_event_types: Types of file events to handle. Acts as an allow list.
-    :param dir_event_types: Types of folder events to handle. Acts as an allow list.
-
-    :cvar float ignore_timeout: Timeout in seconds after which filters for ignored
-        events will expire.
-    """
-
-    _ignored_events: set[_Ignore]
-    local_file_event_queue: Queue[FileSystemEvent]
-
-    def __init__(
-        self,
-        file_event_types: tuple[str, ...] = (
-            EVENT_TYPE_CREATED,
-            EVENT_TYPE_DELETED,
-            EVENT_TYPE_MODIFIED,
-            EVENT_TYPE_MOVED,
-        ),
-        dir_event_types: tuple[str, ...] = (
-            EVENT_TYPE_CREATED,
-            EVENT_TYPE_DELETED,
-            EVENT_TYPE_MOVED,
-        ),
-    ) -> None:
-        super().__init__()
-
-        self._enabled = False
-        self._events_lost = False
-        self.has_events = Condition()
-
-        self.file_event_types = file_event_types
-        self.dir_event_types = dir_event_types
-
-        self._ignored_events = set()
-        self.ignore_timeout = 2.0
-        self.ignore_symlinks = False
-        self.local_file_event_queue = Queue()
-
-    def observer_event_filter(self) -> list[type[FileSystemEvent]]:
-        """
-        Returns the watchdog event classes consumed by this handler, plus
-        ``EventsLostEvent`` when supported by the installed ``watchdog`` version.
-        """
-        classes: list[type[FileSystemEvent]] = []
-        cls: type[FileSystemEvent]
-        for cls in (FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileMovedEvent):
-            if cls.event_type in self.file_event_types:
-                classes.append(cls)
-        for cls in (DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, DirMovedEvent):
-            if cls.event_type in self.dir_event_types:
-                classes.append(cls)
-        lost_event = getattr(_watchdog_events, "EventsLostEvent", None)
-        if lost_event is not None:
-            classes.append(lost_event)
-        return classes
-
-    @property
-    def enabled(self) -> bool:
-        """Whether queuing of events is enabled."""
-        return self._enabled
-
-    @property
-    def events_lost(self) -> bool:
-        """Whether the watcher reported dropped events awaiting reconciliation."""
-        with self.has_events:
-            return self._events_lost
-
-    def enable(self) -> None:
-        """Turn on queueing of events."""
-        self._enabled = True
-
-    def disable(self) -> None:
-        """Turn off queueing of new events and remove all events from queue."""
-        with self.has_events:
-            self._enabled = False
-            self._events_lost = False
-
-            self.drain_queued_events()
-
-    def on_events_lost(self, event: FileSystemEvent) -> None:
-        """Records that watcher events were lost and wakes waiting upload workers."""
-        with self.has_events:
-            if not self._enabled:
-                return
-            self._events_lost = True
-            self.has_events.notify_all()
-
-    def clear_events_lost(self) -> None:
-        """Begin a new scan with no outstanding loss notices."""
-        with self.has_events:
-            self._events_lost = False
-
-    def drain_queued_events(self) -> list[FileSystemEvent]:
-        """Removes and returns all currently queued raw filesystem events."""
-        drained: list[FileSystemEvent] = []
-        with self.has_events:
-            while True:
-                try:
-                    drained.append(self.local_file_event_queue.get_nowait())
-                except Empty:
-                    break
-        return drained
-
-    @contextmanager
-    def ignore(
-        self, *events: FileSystemEvent, recursive: bool = True
-    ) -> Iterator[None]:
-        """A context manager to ignore local file events
-
-        Once a matching event has been registered, further matching events will no
-        longer be ignored unless ``recursive`` is ``True``. If no matching event has
-        occurred before leaving the context, the event will be ignored for
-        :attr:`ignore_timeout` sec after leaving then context and then discarded. This
-        accounts for possible delays in the emission of local file system events.
-
-        This context manager is used to filter out file system events caused by maestral
-        itself, for instance during a download or when moving a conflict.
-
-        :Example:
-
-            Prevent triggereing a sync event when creating a local file:
-
-            >>> from watchdog.events import FileCreatedEvent
-            >>> from maestral.main import Maestral
-            >>> m = Maestral()
-            >>> with m.sync.fs_events.ignore(FileCreatedEvent('path')):
-            ...     open('path').close()
-
-        :param events: Local events to ignore.
-        :param recursive: If ``True``, all child events of a directory event will be
-            ignored as well. This parameter will be ignored for file events.
-        """
-        now = time.time()
-        new_ignores = set()
-        for e in events:
-            new_ignores.add(
-                _Ignore(
-                    event=e,
-                    start_time=now,
-                    ttl=None,
-                    recursive=recursive and e.is_directory,
-                )
-            )
-        self._ignored_events.update(new_ignores)
-
-        try:
-            yield
-        finally:
-            for ignore in new_ignores:
-                ignore.ttl = time.time() + self.ignore_timeout
-
-    def expire_ignored_events(self) -> None:
-        """Removes all expired ignore entries."""
-        now = time.time()
-        for ignore in self._ignored_events.copy():
-            if ignore.ttl and ignore.ttl < now:
-                self._ignored_events.discard(ignore)
-
-    def _is_ignored(self, event: FileSystemEvent) -> bool:
-        """
-        Checks if a file system event should be explicitly ignored because it was
-        triggered by Maestral itself.
-
-        :param event: Local file system event.
-        :returns: Whether the event should be ignored.
-        """
-        for ignore in self._ignored_events.copy():
-            # Remove expired ignores.
-            if ignore.ttl and ignore.ttl < time.time():
-                self._ignored_events.discard(ignore)
-                continue
-
-            ignore_event = ignore.event
-            recursive = ignore.recursive
-
-            # Check if event is directly marked as to ignore.
-            if event == ignore_event:
-                if not recursive:
-                    self._ignored_events.discard(ignore)
-                return True
-
-            # Check if event is marked as to ignore by a recursive parent. For moved
-            # events, source and destination path must both be children of the
-            # respective paths of the event to ignore. Creating and writing files inside
-            # a recursively-ignored newly created folder can emit both created and
-            # modified events on Linux inotify.
-            elif recursive:
-                if event.event_type != ignore_event.event_type and not (
-                    ignore_event.event_type == EVENT_TYPE_CREATED
-                    and event.event_type == EVENT_TYPE_MODIFIED
-                ):
-                    continue
-
-                if not is_equal_or_child(event.src_path, ignore_event.src_path):
-                    continue
-
-                if isinstance(event, FileSystemMovedEvent) and isinstance(
-                    ignore_event, FileSystemMovedEvent
-                ):
-                    if not is_equal_or_child(event.dest_path, ignore_event.dest_path):
-                        continue
-
-                return True
-
-        return False
-
-    def on_any_event(self, event: FileSystemEvent) -> None:
-        """
-        Checks if the system file event should be ignored. If not, adds it to the queue
-        for events to upload. If syncing is paused or stopped, all events will be
-        ignored.
-
-        :param event: Watchdog file event.
-        """
-        # Ignore events if asked to do so.
-        if not self._enabled:
-            return
-
-        # Handle only whitelisted dir event types.
-        if event.is_directory and event.event_type not in self.dir_event_types:
-            return
-
-        # Handle only whitelisted file event types.
-        if not event.is_directory and event.event_type not in self.file_event_types:
-            return
-
-        # Ignore moves onto itself, they may be erroneously emitted on older versions of
-        # macOS. See https://github.com/samschott/maestral/issues/671.
-        if is_moved(event) and event.src_path == event.dest_path:
-            return
-
-        # Skip special filesystem nodes (sockets, FIFOs, device files) that Dropbox
-        # cannot represent and that cannot be safely opened/hashed. Optionally also
-        # skip local symlinks when configured via ``sync.ignore_symlinks``.
-        if event.event_type in (
-            EVENT_TYPE_CREATED,
-            EVENT_TYPE_MODIFIED,
-            EVENT_TYPE_MOVED,
-        ):
-            target_path = event.dest_path if is_moved(event) else event.src_path
-            try:
-                st = os.lstat(target_path)
-            except OSError:
-                st = None
-            if st is not None:
-                if not is_supported_item_mode(st.st_mode):
-                    return
-                if self.ignore_symlinks and S_ISLNK(st.st_mode):
-                    return
-
-        # Check if event should be ignored.
-        if self._is_ignored(event):
-            return
-
-        self.queue_event(event)
-
-    def queue_event(self, event: FileSystemEvent) -> None:
-        """
-        Queues an individual file system event. Notifies / wakes up all threads that are
-        waiting with :meth:`wait_for_event`.
-
-        :param event: File system event to queue.
-        """
-        with self.has_events:
-            self.local_file_event_queue.put(event)
-            self.has_events.notify_all()
-
-    def wait_for_event(self, timeout: float = 40) -> bool:
-        """
-        Blocks until an event is available in the queue or a timeout occurs, whichever
-        comes first. You can use with method to wait for file system events in another
-        thread.
-
-        .. note:: If there are multiple threads waiting for events, all of them will be
-            notified. If one of those threads starts getting events from
-            :attr:`local_file_event_queue`, other threads may find that the queue is
-            empty despite being woken. You should therefore be prepared to handle an
-            empty queue even if this method returns ``True``.
-
-        :param timeout: Maximum time to block in seconds.
-        :returns: ``True`` if an event is available, ``False`` if the call returns due
-            to a timeout.
-        """
-        with self.has_events:
-            if self._events_lost or self.local_file_event_queue.qsize() > 0:
-                return True
-            self.has_events.wait(timeout)
-            return self._events_lost or self.local_file_event_queue.qsize() > 0
-
-
-class ActivityNode:
-    """A node in a sparse tree to represent syncing activity.
-
-    Each node represents an item in the local Dropbox folder. Apart from the root node,
-    items will only be present if they or any of their children have any sync activity.
-
-    :attr children: All children with sync activity. Leaf nodes must represent items
-        that are being uploaded, downloaded, or have a sync error.
-    :attr sync_events: All SyncEvents of this node and its children.
-    """
-
-    __slots__ = ["name", "parent", "children", "sync_events"]
-
-    def __init__(
-        self,
-        name: str,
-        sync_events: Iterable[SyncEvent] = (),
-        parent: ActivityNode | None = None,
-    ) -> None:
-        self.name = name
-        self.parent = parent
-        self.children: dict[str, ActivityNode] = {}
-        self.sync_events = set(sync_events)
-
-    def __repr__(self) -> str:
-        return (
-            f"<{self.__class__.__name__}(name={self.name}, "
-            f"children={self.children}, sync_events={self.sync_events})>"
-        )
-
-
-class ActivityTree(ActivityNode):
-    """The root node in a sync activity tree. Represents Dropbox root."""
-
-    def __init__(self) -> None:
-        super().__init__(name="/")
-        self._lock = RLock()
-
-    @contextmanager
-    def batch(self) -> Iterator[Callable[[SyncEvent], None]]:
-        """Track the events registered by one sync operation until its workers exit."""
-        registered: list[SyncEvent] = []
-
-        def track(event: SyncEvent) -> None:
-            self.add(event)
-            registered.append(event)
-
-        try:
-            yield track
-        finally:
-            # Workers discard completed events. An interrupted batch also leaves
-            # in-flight and never-started events behind. Keep real sync errors
-            # visible and remove by identity so concurrent retries are untouched.
-            with self._lock:
-                for event in registered:
-                    if event in self.sync_events and event.status is not SyncStatus.Failed:
-                        self.discard(event)
-
-    def snapshot(self, dbx_path: str = "/") -> list[SyncEvent]:
-        """Copy activity under the tree lock so readers can iterate outside it."""
-        with self._lock:
-            node = self.get_node(dbx_path)
-            return list(node.sync_events) if node else []
-
-    def has_active(self) -> bool:
-        """Whether any non-failed (queued or in-flight) sync event is active."""
-        with self._lock:
-            return any(e.status is not SyncStatus.Failed for e in self.sync_events)
-
-    def add(self, event: SyncEvent) -> None:
-        with self._lock:
-            parts = event.dbx_path.lstrip("/").split("/")
-
-            # Remove any failures at this path.
-            node = self.get_node(event.dbx_path)
-            if node:
-                failed = [e for e in node.sync_events if e.status is SyncStatus.Failed]
-                for fail in failed:
-                    self.remove(fail)
-
-            # Traverse tree and create children as required.
-            # Insert SyncEvent for each parent as we move down.
-            current_node: ActivityNode = self
-            current_node.sync_events.add(event)
-
-            for part in parts:
-                try:
-                    child_node = current_node.children[part]
-                except KeyError:
-                    child_node = ActivityNode(part, parent=current_node)
-                    current_node.children[part] = child_node
-                child_node.sync_events.add(event)
-                current_node = child_node
-
-    def remove(self, event: SyncEvent) -> None:
-        with self._lock:
-            node = self.get_node(event.dbx_path)
-            if not node:
-                raise KeyError(f"No node at path {event.dbx_path}")
-            if event not in node.sync_events:
-                raise KeyError(f"SyncEvent not found at path {event.dbx_path}")
-
-            # Walk tree upwards. Remove nodes if no SyncEvents remain.
-            node.sync_events.remove(event)
-            parent = node.parent
-
-            while parent:
-                # Remove event from parent.
-                parent.sync_events.remove(event)
-                # Remove node from tree if it is empty.
-                if len(node.sync_events) == 0:
-                    parent.children.pop(node.name)
-                # Move up.
-                node = parent
-                parent = node.parent
-
-    def discard(self, event: SyncEvent) -> None:
-        try:
-            self.remove(event)
-        except KeyError:
-            pass
-
-    def has_path(self, dbx_path: str) -> bool:
-        return self.get_node(dbx_path) is not None
-
-    def get_node(self, dbx_path: str) -> ActivityNode | None:
-        if dbx_path == "/":
-            return self
-
-        with self._lock:
-            parts = dbx_path.lstrip("/").split("/")
-            node: ActivityNode = self
-            for part in parts:
-                try:
-                    node = node.children[part]
-                except KeyError:
-                    return None
-
-            return node
 
 
 _CORRUPT_SQLITE_PRIMARY_CODES: frozenset[int] = frozenset(
@@ -745,6 +284,7 @@ class SyncEngine:
         self._cache_lock = RLock()  # Cache directory lifecycle.
         self._tree_traversal = RLock()  # Sync activity across multiple levels.
 
+        self.relocation = RelocationManager(self)
         _ensure_lease_signal_safe(self._logger)
         self.reload_cached_config(_reconcile_journals=False)
 
@@ -1203,7 +743,7 @@ class SyncEngine:
     # ==== Dropbox relocation journal ==================================================
 
     def _relocation_journal_path(self) -> str:
-        return get_data_path("maestral", f"{self.config_name}.relocation_journal.json")
+        return self.relocation.journal_path()
 
     @staticmethod
     def _dir_matches_identity(
@@ -1211,19 +751,9 @@ class SyncEngine:
         expected_identity: Any,
         expected_mtime_ns: int | None = None,
     ) -> bool:
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return False
-        if not S_ISDIR(st.st_mode):
-            return False
-        if expected_identity is not None:
-            actual_id = get_inode_identity(path, st)
-            if not inode_identity_matches(expected_identity, actual_id):
-                return False
-        if expected_mtime_ns is not None and st.st_mtime_ns != expected_mtime_ns:
-            return False
-        return True
+        return RelocationManager.dir_matches_identity(
+            path, expected_identity, expected_mtime_ns=expected_mtime_ns
+        )
 
     def write_relocation_journal(
         self,
@@ -1236,28 +766,22 @@ class SyncEngine:
         tmp_dest: str | None = None,
         old_stage: str | None = None,
     ) -> None:
-        payload: dict[str, Any] = {
-            "old_path": old_path,
-            "new_path": new_path,
-            "phase": phase,
-            "old_identity": list(old_identity) if old_identity is not None else None,
-            "expected_new_identity": (
-                list(expected_new_identity) if expected_new_identity is not None else None
-            ),
-            "tmp_dest": tmp_dest,
-            "old_stage": old_stage,
-        }
-        self._atomic_write_json(self._relocation_journal_path(), payload)
+        self.relocation.write_journal(
+            old_path,
+            new_path,
+            phase=phase,
+            old_identity=old_identity,
+            expected_new_identity=expected_new_identity,
+            tmp_dest=tmp_dest,
+            old_stage=old_stage,
+        )
 
     def clear_relocation_journal(self) -> None:
-        try:
-            os.unlink(self._relocation_journal_path())
-        except OSError:
-            pass
+        self.relocation.clear_journal()
 
     def has_unresolved_relocation_journal(self) -> bool:
         """Returns True if an interrupted Dropbox root relocation journal is still on disk."""
-        return exists(self._relocation_journal_path())
+        return self.relocation.has_unresolved_journal()
 
     def ensure_relocation_reconciled(self) -> None:
         """
@@ -1265,457 +789,21 @@ class SyncEngine:
         :exc:`NoDropboxDirError` if authoritative root ownership cannot be
         established.
         """
-        if not self.has_unresolved_relocation_journal():
-            return
-        jpath = self._relocation_journal_path()
-        with self.sync_lock:
-            try:
-                self._reconcile_relocation_journal()
-            except OSError as err:
-                raise NoDropboxDirError(
-                    "Interrupted Dropbox folder relocation",
-                    "Could not finish recovering from an interrupted Dropbox folder "
-                    f'move ({err}). Recovery journal: "{jpath}". '
-                    "Sync is paused until recovery succeeds.",
-                ) from err
-            if self.has_unresolved_relocation_journal():
-                raise NoDropboxDirError(
-                    "Interrupted Dropbox folder relocation",
-                    "An interrupted Dropbox folder move left ambiguous source and "
-                    "destination directories. Sync is blocked to prevent unintended "
-                    "remote deletions; verify which Dropbox directory is complete, "
-                    f'remove the incomplete copy, and clear "{jpath}" before resuming.',
-                )
-
-    def _quarantine_malformed_relocation_journal(self, path: str, reason: str) -> None:
-        quarantine = f"{path}.corrupt.{int(time.time())}"
-        try:
-            os.replace(path, quarantine)
-            note = f'Quarantined to "{quarantine}".'
-        except OSError:
-            note = f'Journal left at "{path}".'
-        raise OSError(errno.EIO, f"Malformed relocation journal ({reason}). {note}", path)
+        self.relocation.ensure_reconciled()
 
     def _reconcile_relocation_journal(self) -> None:
-        """
-        Recovers from an interrupted Dropbox root relocation. Leaves the journal
-        intact (blocking sync) whenever both roots exist or authoritative ownership
-        cannot be proven.
-        """
-        path = self._relocation_journal_path()
-        try:
-            with open(path, encoding="utf-8") as fh:
-                journal = json.load(fh)
-        except FileNotFoundError:
-            return
-        except (ValueError, TypeError) as err:
-            self._quarantine_malformed_relocation_journal(path, str(err))
-            return
-
-        if not isinstance(journal, dict):
-            self._quarantine_malformed_relocation_journal(path, "expected JSON object")
-            return
-
-        old_path = str(journal.get("old_path", ""))
-        new_path = str(journal.get("new_path", ""))
-        phase = str(journal.get("phase", ""))
-        old_identity = journal.get("old_identity")
-        expected_new_identity = journal.get("expected_new_identity")
-        tmp_dest = (
-            str(journal["tmp_dest"]) if isinstance(journal.get("tmp_dest"), str) else None
-        )
-        old_stage = (
-            str(journal["old_stage"])
-            if isinstance(journal.get("old_stage"), str)
-            else None
-        )
-        if not old_path or not new_path:
-            self.clear_relocation_journal()
-            return
-
-        old_exists = exists(old_path)
-        new_exists = exists(new_path)
-        new_is_dir = isdir(new_path)
-
-        def _adopt_new_root() -> None:
-            conf_path = str(self._conf.get("sync", "path") or "")
-            if (
-                osp.normpath(self._dropbox_path or "") != osp.normpath(new_path)
-                or osp.normpath(conf_path) != osp.normpath(new_path)
-            ):
-                self._conf.set("sync", "path", new_path)
-                self._dropbox_path = new_path
-                self._mignore_path = osp.join(new_path, MIGNORE_FILE)
-                self._file_cache_path = osp.join(new_path, FILE_CACHE)
-                self._is_fs_case_sensitive = self._check_fs_case_sensitive()
-            if old_stage and isdir(old_stage):
-                if (
-                    not self._remove_verified_relocation_source(old_stage, new_path)
-                    and not self._relocation_dest_covers_indexed_stage(
-                        old_stage, new_path
-                    )
-                ):
-                    return
-            if tmp_dest and exists(tmp_dest):
-                shutil.rmtree(tmp_dest, ignore_errors=True)
-            if expected_new_identity is not None and not self._dir_matches_identity(
-                new_path, expected_new_identity
-            ):
-                return
-            self.clear_relocation_journal()
-
-        if phase == "renaming":
-            if (
-                not old_exists
-                and new_is_dir
-                and self._dir_matches_identity(new_path, expected_new_identity)
-            ):
-                _adopt_new_root()
-            elif (
-                not new_exists
-                and isdir(old_path)
-                and self._dir_matches_identity(old_path, old_identity)
-            ):
-                self.clear_relocation_journal()
-            return
-
-        if phase == "copying":
-            if (
-                not new_exists
-                and isdir(old_path)
-                and self._dir_matches_identity(old_path, old_identity)
-            ):
-                if tmp_dest and exists(tmp_dest):
-                    shutil.rmtree(tmp_dest, ignore_errors=True)
-                self.clear_relocation_journal()
-            elif (
-                not old_exists
-                and not new_exists
-                and old_stage
-                and isdir(old_stage)
-                and self._dir_matches_identity(old_stage, old_identity)
-            ):
-                try:
-                    rename_noreplace(old_stage, old_path)
-                except OSError:
-                    return
-                if tmp_dest and exists(tmp_dest):
-                    shutil.rmtree(tmp_dest, ignore_errors=True)
-                self.clear_relocation_journal()
-            return
-
-        if phase == "committed":
-            stage_ok = True
-            if old_stage and isdir(old_stage) and self._dir_matches_identity(
-                old_stage, old_identity
-            ):
-                stage_ok = self._relocation_dest_covers_indexed_stage(
-                    old_stage, new_path
-                )
-            if (
-                not old_exists
-                and new_is_dir
-                and stage_ok
-                and self._dir_matches_identity(new_path, expected_new_identity)
-            ):
-                _adopt_new_root()
-            return
+        self.relocation.reconcile_journal()
 
     def _relocation_dest_covers_indexed_stage(
         self, old_stage: str, new_root: str
     ) -> bool:
-        """
-        Returns True ONLY if every indexed file, symlink, and directory still
-        present in ``old_stage`` also exists with matching type in ``new_root``.
-        """
-        if not old_stage or not isdir(old_stage):
-            return True
-        stack = [(old_stage, "")]
-        while stack:
-            cur_abs, cur_rel = stack.pop()
-            try:
-                with os.scandir(cur_abs) as it:
-                    entries = list(it)
-            except OSError:
-                return False
-            for entry in entries:
-                if entry.name == FILE_CACHE and not cur_rel:
-                    continue
-                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    return False
-                if not is_supported_item_mode(st.st_mode):
-                    continue
-                dbx_lower = normalize("/" + child_rel.replace(osp.sep, "/"))
-                dst_abs = osp.join(new_root, child_rel)
-                if S_ISDIR(st.st_mode):
-                    if self.get_index_entry(dbx_lower) is not None:
-                        try:
-                            if not S_ISDIR(os.lstat(dst_abs).st_mode):
-                                return False
-                        except OSError:
-                            return False
-                    stack.append((entry.path, child_rel))
-                else:
-                    if self.get_index_entry(dbx_lower) is None:
-                        continue
-                    try:
-                        dst_st = os.lstat(dst_abs)
-                    except OSError:
-                        return False
-                    if S_ISLNK(st.st_mode) and not S_ISLNK(dst_st.st_mode):
-                        return False
-                    if S_ISREG(st.st_mode) and not S_ISREG(dst_st.st_mode):
-                        return False
-        return True
+        return self.relocation.dest_covers_indexed_stage(old_stage, new_root)
 
     def _verify_cross_fs_copy(self, src_root: str, dst_root: str) -> None:
-        """
-        Verifies every supported regular file and symlink under ``src_root`` has
-        an identical counterpart under ``dst_root`` and no active writer holds a
-        source file open (best-effort ``F_SETLEASE`` probe; works on both Linux
-        and macOS without requiring leases).
-        """
-        stack = [(src_root, "")]
-        while stack:
-            cur_src, cur_rel = stack.pop()
-            with os.scandir(cur_src) as it:
-                entries = list(it)
-            for entry in entries:
-                if entry.name == FILE_CACHE and not cur_rel:
-                    excl_dir = osp.join(entry.path, "excluded_cleanup")
-                    if isdir(excl_dir):
-                        for excl_path, excl_st in walk(excl_dir):
-                            if S_ISREG(excl_st.st_mode) and self._has_active_writer(
-                                excl_path
-                            ):
-                                raise MaestralApiError(
-                                    "Cannot move Dropbox folder while files are open for writing",
-                                    f'Pending excluded file "{osp.relpath(excl_path, src_root)}" '
-                                    "is currently open for writing.",
-                                )
-                    continue
-                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
-                src_abs = entry.path
-                dst_abs = osp.join(dst_root, child_rel)
-                st = entry.stat(follow_symlinks=False)
-                if not is_supported_item_mode(st.st_mode):
-                    continue
-                if S_ISDIR(st.st_mode):
-                    if not isdir(dst_abs):
-                        raise MaestralApiError(
-                            "Cross-filesystem copy incomplete",
-                            f'Copied directory "{child_rel}" is missing in destination.',
-                        )
-                    stack.append((src_abs, child_rel))
-                elif S_ISLNK(st.st_mode):
-                    try:
-                        dst_st = os.lstat(dst_abs)
-                        if not S_ISLNK(dst_st.st_mode) or os.readlink(
-                            src_abs
-                        ) != os.readlink(dst_abs):
-                            raise MaestralApiError(
-                                "Cross-filesystem copy changed",
-                                f'Symlink "{child_rel}" changed during move.',
-                            )
-                    except OSError as err:
-                        raise MaestralApiError(
-                            "Cross-filesystem copy incomplete",
-                            f'Could not verify symlink "{child_rel}": {err}',
-                        ) from err
-                elif S_ISREG(st.st_mode):
-                    if self._has_active_writer(src_abs):
-                        raise MaestralApiError(
-                            "Cannot move Dropbox folder while files are open for writing",
-                            f'File "{child_rel}" is currently open for writing.',
-                        )
-                    try:
-                        dst_st = os.lstat(dst_abs)
-                    except OSError as err:
-                        raise MaestralApiError(
-                            "Cross-filesystem copy incomplete",
-                            f'Copied file "{child_rel}" is missing in destination.',
-                        ) from err
-                    if not S_ISREG(dst_st.st_mode) or dst_st.st_size != st.st_size:
-                        raise MaestralApiError(
-                            "Cross-filesystem copy changed",
-                            f'File "{child_rel}" changed size during move.',
-                        )
-                    src_h, _ = content_hash_with_stat(src_abs)
-                    dst_h, _ = content_hash_with_stat(dst_abs)
-                    if src_h is None or dst_h is None or src_h != dst_h:
-                        raise MaestralApiError(
-                            "Cross-filesystem copy changed",
-                            f'File "{child_rel}" content changed during move.',
-                        )
+        self.relocation.verify_cross_fs_copy(src_root, dst_root)
 
     def _remove_verified_relocation_source(self, old_stage: str, new_root: str) -> bool:
-        """
-        Post-order removes files from ``old_stage`` ONLY when a matching file exists
-        in ``new_root`` and no active writer holds the source file open.
-        Returns ``True`` if ``old_stage`` was completely removed, ``False`` if any
-        file or directory had to be preserved.
-        """
-        if not exists(old_stage):
-            return True
-
-        def _prune(cur_abs: str, cur_rel: str) -> bool:
-            preserved = False
-            try:
-                with os.scandir(cur_abs) as it:
-                    entries = list(it)
-            except FileNotFoundError:
-                return True
-            except OSError:
-                return False
-            for entry in entries:
-                child_rel = osp.join(cur_rel, entry.name) if cur_rel else entry.name
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    preserved = True
-                    continue
-                if entry.name == FILE_CACHE and not cur_rel:
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                    continue
-                if S_ISDIR(st.st_mode):
-                    if not _prune(entry.path, child_rel):
-                        preserved = True
-                elif not is_supported_item_mode(st.st_mode):
-                    preserved = True
-                elif S_ISLNK(st.st_mode):
-                    dst_abs = osp.join(new_root, child_rel)
-                    try:
-                        if S_ISLNK(os.lstat(dst_abs).st_mode) and os.readlink(
-                            entry.path
-                        ) == os.readlink(dst_abs):
-                            os.unlink(entry.path)
-                        else:
-                            preserved = True
-                    except OSError:
-                        preserved = True
-                elif S_ISREG(st.st_mode):
-                    dst_abs = osp.join(new_root, child_rel)
-                    try:
-                        dst_st = os.lstat(dst_abs)
-                    except OSError:
-                        preserved = True
-                        continue
-                    if not S_ISREG(dst_st.st_mode) or dst_st.st_size != st.st_size:
-                        preserved = True
-                        continue
-                    try:
-                        dst_h, dst_hashed_st = content_hash_with_stat(dst_abs)
-                    except OSError:
-                        preserved = True
-                        continue
-                    if dst_h is None or dst_hashed_st is None:
-                        preserved = True
-                        continue
-                    try:
-                        src_h, src_st = content_hash_with_stat(entry.path)
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        preserved = True
-                        continue
-                    if src_h is None or src_st is None or src_h != dst_h:
-                        preserved = True
-                        continue
-                    flags = (
-                        os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_NONBLOCK", 0)
-                    )
-                    try:
-                        fd = os.open(entry.path, flags)
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        preserved = True
-                        continue
-                    try:
-                        fd_st = os.fstat(fd)
-                        if not S_ISREG(fd_st.st_mode) or (
-                            fd_st.st_dev,
-                            fd_st.st_ino,
-                            fd_st.st_size,
-                            fd_st.st_mtime_ns,
-                            fd_st.st_ctime_ns,
-                        ) != (
-                            src_st.st_dev,
-                            src_st.st_ino,
-                            src_st.st_size,
-                            src_st.st_mtime_ns,
-                            src_st.st_ctime_ns,
-                        ):
-                            preserved = True
-                            continue
-                        with self._best_effort_read_lease(fd) as active_writer:
-                            if active_writer:
-                                preserved = True
-                                continue
-                            try:
-                                cur_dst_st = os.lstat(dst_abs)
-                            except OSError:
-                                preserved = True
-                                continue
-                            if not S_ISREG(cur_dst_st.st_mode) or (
-                                cur_dst_st.st_dev,
-                                cur_dst_st.st_ino,
-                                cur_dst_st.st_size,
-                                cur_dst_st.st_mtime_ns,
-                                cur_dst_st.st_ctime_ns,
-                            ) != (
-                                dst_hashed_st.st_dev,
-                                dst_hashed_st.st_ino,
-                                dst_hashed_st.st_size,
-                                dst_hashed_st.st_mtime_ns,
-                                dst_hashed_st.st_ctime_ns,
-                            ):
-                                preserved = True
-                                continue
-                            cur_st = os.lstat(entry.path)
-                            if (
-                                cur_st.st_dev,
-                                cur_st.st_ino,
-                                cur_st.st_size,
-                                cur_st.st_mtime_ns,
-                                cur_st.st_ctime_ns,
-                            ) != (
-                                src_st.st_dev,
-                                src_st.st_ino,
-                                src_st.st_size,
-                                src_st.st_mtime_ns,
-                                src_st.st_ctime_ns,
-                            ):
-                                preserved = True
-                                continue
-                            os.unlink(entry.path)
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        preserved = True
-                    finally:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-            if preserved:
-                return False
-            try:
-                os.rmdir(cur_abs)
-                return True
-            except FileNotFoundError:
-                return True
-            except OSError:
-                return False
-
-        return _prune(old_stage, "")
+        return self.relocation.remove_verified_source(old_stage, new_root)
 
     # ==== Excluded-folder local cleanup ===============================================
 
@@ -4451,18 +3539,36 @@ class SyncEngine:
         self, events: Collection[FileSystemEvent]
     ) -> list[FileSystemEvent]:
         """
-        Takes local file events and cleans them up as follows:
+        Cleans local file events and queues any paths that require a follow-up
+        rescan (e.g., temporary create+delete pairs from atomic writes).
+
+        :param events: Iterable of :class:`watchdog.FileSystemEvent`.
+        :returns: List of :class:`watchdog.FileSystemEvent`.
+        """
+        cleaned_events, rescan_paths = self._clean_local_events_pure(events)
+        for path in rescan_paths:
+            self.rescan(path)
+        return cleaned_events
+
+    def _clean_local_events_pure(
+        self, events: Collection[FileSystemEvent]
+    ) -> tuple[list[FileSystemEvent], list[str | bytes]]:
+        """
+        Pure transformation of local file events without side effects:
 
         1) Keep only a single event per path, unless the item type changed (e.g., from
            file to folder).
         2) Collapses moved and deleted events of folders with those of their children.
+        3) Collects paths that need a follow-up rescan instead of mutating queues.
 
         The order of events will be preserved according to the first event registered
         for that path.
 
         :param events: Iterable of :class:`watchdog.FileSystemEvent`.
-        :returns: List of :class:`watchdog.FileSystemEvent`.
+        :returns: Tuple of ``(cleaned_events, rescan_paths)``.
         """
+        rescan_paths: list[str | bytes] = []
+
         # COMBINE EVENTS TO ONE EVENT PER PATH
 
         # Move events are difficult to combine with other event types, we split them
@@ -4621,7 +3727,7 @@ class SyncEngine:
                         # the path because some atomic modifications may be reported as
                         # out-of-order created and deleted events on macOS.
                         del events_for_path[path]
-                        self.rescan(path)
+                        rescan_paths.append(path)
 
         # Recombine moved events if we have retained both sides of event during the
         # above consolidation.
@@ -4716,7 +3822,7 @@ class SyncEngine:
         if large_batch:
             gc.collect()
 
-        return cleaned_events
+        return cleaned_events, rescan_paths
 
     def _should_split_excluded(self, event: FileMovedEvent | DirMovedEvent) -> bool:
         dbx_src_path = self.to_dbx_path(event.src_path)
@@ -8020,54 +7126,6 @@ def do_parallel(
             for future in pending:
                 future.cancel()
 
-
-def is_moved(event: FileSystemEvent) -> TypeGuard[FileMovedEvent | DirMovedEvent]:
-    return event.event_type == EVENT_TYPE_MOVED
-
-
-def is_deleted(event: FileSystemEvent) -> TypeGuard[FileDeletedEvent | DirDeletedEvent]:
-    return event.event_type == EVENT_TYPE_DELETED
-
-
-def is_created(event: FileSystemEvent) -> TypeGuard[FileCreatedEvent | DirCreatedEvent]:
-    return event.event_type == EVENT_TYPE_CREATED
-
-
-@overload
-def split_moved_event(
-    event: FileMovedEvent,
-) -> tuple[FileDeletedEvent, FileCreatedEvent]: ...
-
-
-@overload
-def split_moved_event(
-    event: DirMovedEvent,
-) -> tuple[DirDeletedEvent, DirCreatedEvent]: ...
-
-
-def split_moved_event(
-    event: FileMovedEvent | DirMovedEvent,
-) -> tuple[FileSystemEvent, FileSystemEvent]:
-    """
-    Splits a FileMovedEvent or DirMovedEvent into "deleted" and "created" events of the
-    same type. A new attribute ``move_id`` is added to both instances.
-
-    :param event: Original event.
-    :returns: Tuple of deleted and created events.
-    """
-    created_event_cls: type[FileSystemEvent]
-    deleted_event_cls: type[FileSystemEvent]
-    if event.is_directory:
-        created_event_cls = DirCreatedEvent
-        deleted_event_cls = DirDeletedEvent
-    else:
-        created_event_cls = FileCreatedEvent
-        deleted_event_cls = FileDeletedEvent
-
-    deleted_event = deleted_event_cls(event.src_path)
-    created_event = created_event_cls(event.dest_path)
-
-    return deleted_event, created_event
 
 
 class pf_repr:
