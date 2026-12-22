@@ -71,32 +71,29 @@ def test_upload_worker_periodically_retries_stored_upload_errors_while_busy(
     mgr.startup_completed.set()
 
     # Simulate a busy daemon (wait_for_local_changes always returns True) across advancing time.
-    times = iter([100.0, 159.0, 160.0, 279.0, 280.0])
+    cycle_times = [100.0, 159.0, 160.0, 279.0, 280.0]
+    current_t = [cycle_times[0]]
     retried_at: list[float] = []
     cycles = 0
 
     def fake_monotonic() -> float:
-        return next(times)
+        return current_t[0]
 
     def fake_wait() -> bool:
         nonlocal cycles
         cycles += 1
-        if cycles >= 5:
+        if cycles >= len(cycle_times):
             mgr.running.clear()
+        else:
+            current_t[0] = cycle_times[cycles]
         return True
 
     def fake_queue_retries() -> int:
         retried_at.append(current_t[0])
         return 1
 
-    current_t = [0.0]
-
-    def tracked_monotonic() -> float:
-        current_t[0] = fake_monotonic()
-        return current_t[0]
-
     with (
-        mock.patch("maestral.manager.time.monotonic", side_effect=tracked_monotonic),
+        mock.patch("maestral.manager.time.monotonic", side_effect=fake_monotonic),
         mock.patch.object(m.sync, "wait_for_local_changes", side_effect=fake_wait),
         mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
         mock.patch.object(m.sync, "upload_sync_cycle"),
