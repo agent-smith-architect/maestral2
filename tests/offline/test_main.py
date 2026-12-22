@@ -297,6 +297,35 @@ def test_complete_startup_sync_respects_early_pause(tmp_path: Path) -> None:
         m.close()
 
 
+def test_explicit_sync_status_prevents_idle_flicker_while_sibling_worker_active(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Explicit worker status prevents one worker's IDLE log from masking another active worker."""
+    m.set_conf("auth", "account_id", "configured")
+    m.sync.dropbox_path = str(tmp_path)
+    m.manager.running.set()
+    m.manager.autostart.set()
+    m._logger.info(maestral.main.IDLE)
+
+    with (
+        patch.object(m.manager, "connected", True),
+        patch.object(type(m), "connected", new_callable=PropertyMock, return_value=True),
+    ):
+        assert m.status == maestral.main.IDLE
+        assert m.get_status_summary()["idle"] is True
+
+        with m.manager.sync_status.active("download"):
+            # Even if the last INFO log line was IDLE from the upload thread,
+            # status and summary must reflect active syncing.
+            assert m.status == maestral.main.SYNCING
+            summary = m.get_status_summary()
+            assert summary["status"] == maestral.main.SYNCING
+            assert summary["idle"] is False
+
+        assert m.status == maestral.main.IDLE
+        assert m.get_status_summary()["idle"] is True
+
+
 def test_pausing_status_while_sync_busy_does_not_report_syncing(
     m: Maestral, tmp_path: Path
 ) -> None:

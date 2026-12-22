@@ -566,6 +566,11 @@ class ActivityTree(ActivityNode):
             node = self.get_node(dbx_path)
             return list(node.sync_events) if node else []
 
+    def has_active(self) -> bool:
+        """Whether any non-failed (queued or in-flight) sync event is active."""
+        with self._lock:
+            return any(e.status is not SyncStatus.Failed for e in self.sync_events)
+
     def add(self, event: SyncEvent) -> None:
         with self._lock:
             parts = event.dbx_path.lstrip("/").split("/")

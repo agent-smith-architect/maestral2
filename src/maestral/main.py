@@ -703,6 +703,20 @@ class Maestral:
         else:
             return self.manager.connected
 
+    def _active_sync_status_message(self) -> str:
+        """
+        Resolves the live status string when syncing is connected and unpaused,
+        combining explicit worker activity with the latest progress message so one
+        finishing worker never masks another worker's active sync as IDLE.
+        """
+        last_msg = self._log_handler_info_cache.get_last_message() or IDLE
+        active = self.manager.sync_status.is_syncing or self.sync.activity.has_active()
+        if last_msg == PAUSED:
+            return SYNCING
+        if active and last_msg == IDLE:
+            return SYNCING
+        return last_msg
+
     @property
     def status(self) -> str:
         """The last status message (read only). This can be displayed as information to
@@ -718,7 +732,7 @@ class Maestral:
         elif not self.connected:
             return CONNECTING
         else:
-            return self._log_handler_info_cache.get_last_message()
+            return self._active_sync_status_message()
 
     def get_status_summary(self, *, include_details: bool = False) -> dict[str, Any]:
         """Read local state without unlocking the keyring or contacting Dropbox.
@@ -746,17 +760,18 @@ class Maestral:
         elif not connected:
             status = CONNECTING
         else:
-            status = self._log_handler_info_cache.get_last_message() or IDLE
-            if status == PAUSED:
-                # A resume can precede the first log entry from the new worker.
-                status = SYNCING
+            status = self._active_sync_status_message()
 
         issue_count = self.sync.sync_error_count() + len(fatal)
         if issue_count and status == IDLE:
             status = "Sync needs attention"
         summary: dict[str, Any] = {
             "status": status,
-            "idle": status == IDLE and not issue_count,
+            "idle": (
+                status == IDLE
+                and not issue_count
+                and not self.manager.sync_status.is_syncing
+            ),
             "usage": self._state.get("account", "usage"),
             "configured": configured,
             "starting": starting and not fatal,

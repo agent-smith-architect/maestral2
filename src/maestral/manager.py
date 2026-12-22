@@ -138,6 +138,41 @@ class PersistentQueue(Generic[T]):
         return entry in self._persistent
 
 
+class SyncStatusTracker:
+    """Thread-safe tracker of active sync worker phases (startup/upload/download)."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active: dict[str, int] = {}
+
+    @contextmanager
+    def active(self, worker: str) -> Iterator[None]:
+        with self._lock:
+            self._active[worker] = self._active.get(worker, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                remaining = self._active.get(worker, 0) - 1
+                if remaining <= 0:
+                    self._active.pop(worker, None)
+                else:
+                    self._active[worker] = remaining
+
+    @property
+    def is_syncing(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def active_workers(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._active)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._active.clear()
+
+
 class SyncManager:
     """Class to manage sync threads
 
@@ -173,6 +208,7 @@ class SyncManager:
         self._generation = 0
         self._cancel_event = Event()
         self._worker_threads: list[Thread] = []
+        self.sync_status = SyncStatusTracker()
 
         self.download_queue = PersistentQueue(self._state, "sync", "pending_downloads")
 
@@ -1448,16 +1484,18 @@ class SyncManager:
                     self.sync.ensure_dropbox_folder_present()
 
                     if has_changes:
-                        self._logger.info(SYNCING)
-                        self.sync.download_sync_cycle()
+                        with self.sync_status.active("download"):
+                            self._logger.info(SYNCING)
+                            self.sync.download_sync_cycle()
+
+                            if not self._is_current_generation(gen, running):
+                                return
+                            self._refresh_space_usage()
 
                         if not self._is_current_generation(gen, running):
                             return
-                        self._refresh_space_usage()
-
-                        if not self._is_current_generation(gen, running):
-                            return
-                        self._logger.info(IDLE)
+                        if not self.sync_status.is_syncing:
+                            self._logger.info(IDLE)
 
         _free_memory()
 
@@ -1585,13 +1623,15 @@ class SyncManager:
                         if not self._is_current_generation(gen, running):
                             self.download_queue.requeue(dbx_path_lower)
                             return
-                        try:
-                            self.sync.get_remote_item(dbx_path_lower)
-                        except BaseException:
-                            self.download_queue.requeue(dbx_path_lower)
-                            raise
-                        self.download_queue.task_done(dbx_path_lower)
-                        self._logger.info(IDLE)
+                        with self.sync_status.active("folder_download"):
+                            try:
+                                self.sync.get_remote_item(dbx_path_lower)
+                            except BaseException:
+                                self.download_queue.requeue(dbx_path_lower)
+                                raise
+                            self.download_queue.task_done(dbx_path_lower)
+                        if not self.sync_status.is_syncing:
+                            self._logger.info(IDLE)
 
         _free_memory()
 
@@ -1602,8 +1642,9 @@ class SyncManager:
             return False
         if time.monotonic() - last_scan < _FALLBACK_RESCAN_INTERVAL:
             return False
-        self._logger.info("Running periodic 24-hour local consistency scan")
-        self.sync.upload_local_changes_while_inactive()
+        with self.sync_status.active("upload"):
+            self._logger.info("Running periodic 24-hour local consistency scan")
+            self.sync.upload_local_changes_while_inactive()
         return True
 
     def upload_worker(
@@ -1639,7 +1680,8 @@ class SyncManager:
                     if self._maybe_run_fallback_rescan():
                         if not self._is_current_generation(gen, running):
                             return
-                        self._logger.info(IDLE)
+                        if not self.sync_status.is_syncing:
+                            self._logger.info(IDLE)
                     has_changes = self.sync.wait_for_local_changes()
 
                     if not self._is_current_generation(gen, running):
@@ -1648,7 +1690,8 @@ class SyncManager:
                     self.sync.ensure_dropbox_folder_present()
 
                     if has_changes:
-                        if self.sync.upload_sync_cycle():
+                        did_work = self.sync.upload_sync_cycle()
+                        if did_work and not self.sync_status.is_syncing:
                             self._logger.info(IDLE)
 
         _free_memory()
@@ -1680,7 +1723,7 @@ class SyncManager:
             else preflight_event
         )
         try:
-            with self.sync.bind_cancel_event(cancel):
+            with self.sync.bind_cancel_event(cancel), self.sync_status.active("startup"):
                 with self._handle_sync_thread_errors(running, autostart, gen):
                     if not self._is_current_generation(gen, running):
                         startup_completed.set()
