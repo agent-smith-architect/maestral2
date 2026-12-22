@@ -1759,7 +1759,7 @@ class SyncManager:
             return False
         with self.sync_status.active("upload"):
             self._logger.info("Running periodic 24-hour local consistency scan")
-            self.sync.upload_local_changes_while_inactive()
+            self.sync.upload_local_changes_while_inactive(remove_ignored=False)
         return True
 
     def upload_worker(

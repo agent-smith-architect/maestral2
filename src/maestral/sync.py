@@ -2991,11 +2991,14 @@ class SyncEngine:
     # ==== Upload sync =================================================================
 
     def upload_local_changes_while_inactive(
-        self, *, extra_retry_paths_lower: Collection[str] = ()
+        self, *, extra_retry_paths_lower: Collection[str] = (), remove_ignored: bool = True
     ) -> None:
         """
         Collects changes while sync has not been running and uploads them to Dropbox.
         Call this method when resuming sync or reconciling after watcher event loss.
+
+        :param remove_ignored: On startup, remove tracked items newly matched by
+            .mignore from Dropbox. Live scans only propagate actual deletions.
         """
         with self.sync_lock:
             # Consume any pre-scan event-loss marker before walking the filesystem so
@@ -3023,6 +3026,7 @@ class SyncEngine:
                 events, local_cursor = self._get_local_changes_while_inactive(
                     retry_paths_lower=failed_upload_paths_lower,
                     unreadable_dirs_lower=unreadable_dirs_lower,
+                    remove_ignored=remove_ignored,
                 )
             except OSError as err:
                 if err.filename == self.dropbox_path:
@@ -3248,6 +3252,8 @@ class SyncEngine:
         self,
         retry_paths_lower: Collection[str] = (),
         unreadable_dirs_lower: set[str] | None = None,
+        *,
+        remove_ignored: bool = True,
     ) -> tuple[list[FileSystemEvent], float]:
         """
         Retrieves all local changes since the last sync by performing a full scan of the
@@ -3382,7 +3388,9 @@ class SyncEngine:
             ):
                 continue
             local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
-            is_mignore = self._is_mignore_path(entry.dbx_path_cased, entry.is_directory)
+            is_mignore = remove_ignored and self._is_mignore_path(
+                entry.dbx_path_cased, entry.is_directory
+            )
             try:
                 exists_or_unicode_equiv = (
                     self._exists_with_given_casing(local_path_indexed)
@@ -3469,7 +3477,7 @@ class SyncEngine:
                     continue
 
         self.upload_local_changes_while_inactive(
-            extra_retry_paths_lower=retry_paths_lower
+            extra_retry_paths_lower=retry_paths_lower, remove_ignored=False
         )
         if self._is_cancelled():
             raise CancelledError("Sync cancelled")
@@ -4837,19 +4845,16 @@ class SyncEngine:
             self._thread_cancel.upload_deferred = True
             return SyncStatus.Skipped
 
-        # Revalidate before remote deletion: never delete a remote item when an item
-        # with matching type and exact casing still exists locally (or is inaccessible)
-        # unless the path is now excluded by .mignore.
-        if not self._is_mignore_path(event.dbx_path, event.is_directory):
-            path_exists, path_is_dir, perm_err = self._safe_path_status(
-                event.local_path
+        # Even intentional .mignore cleanup must stop if access was lost since
+        # the scan. For normal deletions, also check for a recreated local item.
+        path_exists, path_is_dir, perm_err = self._safe_path_status(event.local_path)
+        if perm_err is not None:
+            self._logger.debug(
+                'Skipping deletion of inaccessible local path "%s"', event.dbx_path
             )
-            if perm_err is not None:
-                self._logger.debug(
-                    'Skipping deletion of inaccessible local path "%s"', event.dbx_path
-                )
-                self._thread_cancel.upload_deferred = True
-                return SyncStatus.Skipped
+            self._thread_cancel.upload_deferred = True
+            return SyncStatus.Skipped
+        if not self._is_mignore_path(event.dbx_path, event.is_directory):
             if path_exists and path_is_dir == event.is_directory:
                 try:
                     same_casing = self._exists_with_given_casing(event.local_path)

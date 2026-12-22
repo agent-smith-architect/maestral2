@@ -199,4 +199,62 @@ def test_fallback_24h_rescan_triggers_only_after_interval(
 
         now[0] = 1000.0 + _FALLBACK_RESCAN_INTERVAL + 1.0
         assert mgr._maybe_run_fallback_rescan() is True
-        scan_spy.assert_called_once_with()
+        scan_spy.assert_called_once_with(remove_ignored=False)
+
+
+def test_periodic_scan_does_not_delete_existing_ignored_items(
+    m: Maestral, tmp_path: Path
+) -> None:
+    """Only restart reconciliation applies new ignore rules to tracked items."""
+    sync = m.sync
+    sync.dropbox_path = str(tmp_path)
+    (tmp_path / "tracked.log").write_text("keep")
+    (tmp_path / "private").mkdir()
+    (tmp_path / ".mignore").write_text("*.log\nprivate/\n")
+    sync.load_mignore_file()
+    for path, kind in (
+        ("/tracked.log", ItemType.File),
+        ("/private", ItemType.Folder),
+        ("/missing.txt", ItemType.File),
+    ):
+        sync._index_table.save(
+            IndexEntry(
+                dbx_path_cased=path,
+                dbx_path_lower=path,
+                dbx_id=f"id:{path}",
+                item_type=kind,
+                rev="folder" if kind is ItemType.Folder else "rev1",
+                last_sync=1.0,
+            )
+        )
+
+    sync._last_full_local_scan_mono = 1.0
+    with (
+        mock.patch("maestral.manager._FALLBACK_RESCAN_INTERVAL", 0),
+        mock.patch.object(sync, "apply_local_changes") as apply,
+    ):
+        assert m.manager._maybe_run_fallback_rescan()
+        periodic = apply.call_args.args[0]
+        assert {e.dbx_path for e in periodic if e.is_deleted} == {"/missing.txt"}
+
+        sync._reconcile_after_events_lost()
+        recovered = apply.call_args.args[0]
+        assert {e.dbx_path for e in recovered if e.is_deleted} == {"/missing.txt"}
+
+        sync.upload_local_changes_while_inactive()
+        restart = apply.call_args.args[0]
+        assert apply.call_count == 3
+        assert {e.dbx_path for e in restart if e.is_deleted} == {
+            "/missing.txt",
+            "/tracked.log",
+            "/private",
+        }
+
+    # Permissions may change between the scan and processing its deletions.
+    tracked = next(e for e in restart if e.dbx_path == "/tracked.log")
+    with (
+        mock.patch.object(sync, "_safe_path_status", return_value=(True, False, PermissionError())),
+        mock.patch.object(m.client, "get_metadata", return_value=None) as lookup,
+    ):
+        assert sync._on_local_deleted(tracked) is SyncStatus.Skipped
+        lookup.assert_not_called()
