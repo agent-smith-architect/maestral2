@@ -1,3 +1,13 @@
+## v2.4.2
+
+* If the Dropbox notification connection drops, Maestral keeps the file
+  watcher running and checks the saved cursor after a short delay. If the
+  main Dropbox API is also unreachable, normal reconnect recovery applies.
+* Full scans reuse paths already checked during the folder walk. Empty
+  remote updates no longer force a full garbage collection.
+* The Mac menu starts its helper less often when sync is idle. Opening
+  the menu still requests fresh details immediately.
+
 ## v2.4.1
 
 * Maestral checks again before deleting a Dropbox item if a tracked file or
