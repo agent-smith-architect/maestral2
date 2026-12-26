@@ -157,9 +157,11 @@ def test_download_sync_cycle_uses_single_state_save_outside_initial_indexing(
         ),
         mock.patch.object(m.sync, "apply_remote_changes", return_value=[]),
         mock.patch.object(m.sync._state, "save", wraps=m.sync._state.save) as save_spy,
+        mock.patch("maestral.sync.gc.collect") as collect,
     ):
         m.sync.download_sync_cycle()
 
+    collect.assert_not_called()
     assert save_spy.call_count == 1
     assert m.sync.remote_cursor == "cursor-2"
 

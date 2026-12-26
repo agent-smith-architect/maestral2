@@ -1472,12 +1472,30 @@ class SyncManager:
         startup_completed.wait()
 
         next_root_check = 0.0
+        poll_backoff = self.connection_check_interval
         with self.sync.bind_cancel_event(cancel):
             while self._is_current_generation(gen, running):
                 with self._handle_sync_thread_errors(running, autostart, gen):
-                    has_changes = self.sync.wait_for_remote_changes(
-                        self.sync.remote_cursor
-                    )
+                    cursor = self.sync.remote_cursor
+                    try:
+                        has_changes = self.sync.wait_for_remote_changes(cursor)
+                    except DropboxConnectionError:
+                        # A broken notification socket (e.g. after sleep) does
+                        # not invalidate the local watcher or the saved cursor.
+                        # Check the main API after a cancellable delay. Failure
+                        # there still goes through normal disconnect recovery.
+                        self._logger.debug(
+                            "Notification connection lost, checking changes in %s s",
+                            poll_backoff,
+                        )
+                        if cancel.wait(poll_backoff):
+                            return
+                        poll_backoff = min(
+                            2 * poll_backoff, _HEALTHY_CONNECTION_CHECK_INTERVAL
+                        )
+                        has_changes = True
+                    else:
+                        poll_backoff = self.connection_check_interval
 
                     if not self._is_current_generation(gen, running):
                         return

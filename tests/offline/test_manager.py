@@ -498,3 +498,82 @@ def test_ensure_dropbox_folder_present_wraps_oserror_on_case_insensitive_fs(
         pytest.raises(InsufficientPermissionsError),
     ):
         m.sync.ensure_dropbox_folder_present()
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "paused", "api_down", "root_changed"])
+def test_notify_disconnect_keeps_watcher_until_api_failure(
+    m: Maestral, outcome: str
+) -> None:
+    from maestral.exceptions import DropboxConnectionError
+
+    mgr = m.manager
+    mgr.running.set()
+    mgr.startup_completed.set()
+    m.sync.remote_cursor = "saved"
+    cancel = mgr._cancel_event
+    events = []
+
+    def poll(cursor: str) -> bool:
+        assert cursor == "saved"
+        events.append("poll")
+        if events.count("poll") > 1:
+            mgr.running.clear()
+            return False
+        raise DropboxConnectionError("notification socket lost")
+
+    def check(**kwargs: int) -> bool:
+        events.append("root")
+        return outcome == "root_changed"
+
+    def download() -> None:
+        events.append("download")
+        if outcome == "api_down":
+            raise DropboxConnectionError("API offline")
+
+    def stop(**kwargs: bool) -> None:
+        events.append("stop")
+        mgr.running.clear()
+
+    with (
+        mock.patch.object(m.sync, "wait_for_remote_changes", side_effect=poll),
+        mock.patch.object(cancel, "wait", return_value=outcome == "paused") as wait,
+        mock.patch.object(mgr, "check_and_update_path_root", side_effect=check),
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
+        mock.patch.object(m.sync, "download_sync_cycle", side_effect=download),
+        mock.patch.object(mgr, "_refresh_space_usage"),
+        mock.patch.object(mgr, "_stop_internal", side_effect=stop),
+    ):
+        mgr.download_worker(mgr.running, mgr.startup_completed, mgr.autostart)
+
+    wait.assert_called_once_with(mgr.connection_check_interval)
+    assert events == {
+        "paused": ["poll"],
+        "root_changed": ["poll", "root"],
+        "api_down": ["poll", "root", "download", "stop"],
+        "recovered": ["poll", "root", "download", "poll"],
+    }[outcome]
+
+
+def test_notify_disconnect_backoff_resets_after_success(m: Maestral) -> None:
+    from maestral.exceptions import DropboxConnectionError
+
+    mgr = m.manager
+    mgr.running.set()
+    mgr.startup_completed.set()
+    offline = DropboxConnectionError("notification socket lost")
+    with (
+        mock.patch.object(
+            m.sync, "wait_for_remote_changes", side_effect=[offline] * 5 + [False, offline]
+        ),
+        mock.patch.object(
+            mgr._cancel_event, "wait", side_effect=[False] * 5 + [True]
+        ) as wait,
+        mock.patch.object(mgr, "check_and_update_path_root", return_value=False),
+        mock.patch.object(m.sync, "ensure_dropbox_folder_present"),
+        mock.patch.object(m.sync, "download_sync_cycle") as download,
+        mock.patch.object(mgr, "_refresh_space_usage"),
+    ):
+        mgr.download_worker(mgr.running, mgr.startup_completed, mgr.autostart)
+
+    assert [c.args[0] for c in wait.call_args_list] == [10, 20, 40, 60, 60, 10]
+    assert download.call_count == 5

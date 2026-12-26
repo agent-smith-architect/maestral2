@@ -1667,7 +1667,7 @@ class SyncEngine:
         :returns: Index entry or ``None`` if no entry exists for the given path.
         """
         dbx_path_cased = self.to_dbx_path(local_path)
-        dbx_path_lower = self.to_dbx_path_lower(local_path)
+        dbx_path_lower = normalize(dbx_path_cased)
 
         index_entry = self.get_index_entry(dbx_path_lower)
 
@@ -3289,6 +3289,7 @@ class SyncEngine:
         changes: list[FileSystemEvent] = []
         snapshot_time = time.time()
         retry_set = set(retry_paths_lower)
+        verified_paths: set[str] = set()
         observed_unicode_norm: set[str] = set()
         if unreadable_dirs_lower is None:
             unreadable_dirs_lower = set()
@@ -3318,11 +3319,24 @@ class SyncEngine:
                 p, exc, unreadable_dirs_lower
             ),
         ):
-            if self.is_pending_excluded_deletion(self.to_dbx_path_lower(local_path)):
+            if self._pending_excluded_paths_cache and self.is_pending_excluded_deletion(
+                self.to_dbx_path_lower(local_path)
+            ):
                 continue
-            observed_unicode_norm.add(normalize_unicode(local_path))
             is_dir = S_ISDIR(stat.st_mode)
             index_entry = self.get_index_entry_for_local_path(local_path)
+
+            # The walk already checked the ignore rules, type and spelling.
+            # Keep ambiguous Unicode spellings and type changes on the full
+            # reconciliation path. Each name is retained in only one set.
+            if (
+                index_entry is not None
+                and index_entry.is_directory == is_dir
+                and self.to_local_path_from_cased(index_entry.dbx_path_cased) == local_path
+            ):
+                verified_paths.add(local_path)
+            else:
+                observed_unicode_norm.add(normalize_unicode(local_path))
 
             if index_entry:
                 is_new = False
@@ -3383,6 +3397,8 @@ class SyncEngine:
                     event1 = FileCreatedEvent(local_path)
                     changes += [event0, event1]
 
+        del hash_map
+
         # Do not emit events for directories that proved unreadable when descended into;
         # otherwise creating an unreadable new folder would clear its permission error.
         if unreadable_dirs_lower:
@@ -3400,6 +3416,8 @@ class SyncEngine:
             ):
                 continue
             local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
+            if local_path_indexed in verified_paths:
+                continue
             is_mignore = remove_ignored and self._is_mignore_path(
                 entry.dbx_path_cased, entry.is_directory
             )
@@ -5314,10 +5332,11 @@ class SyncEngine:
                 if self._is_cancelled():
                     raise CancelledError("Sync cancelled")
 
-                # Free memory early to prevent fragmentation.
-                del changes
-                del downloaded
-                gc.collect()
+                # Empty cursor checks have no batch to collect.
+                if changes:
+                    del changes
+                    del downloaded
+                    gc.collect()
 
             self._state.set_many(
                 [
@@ -7316,7 +7335,9 @@ class SyncEngine:
                 if self._ignore_symlinks and S_ISLNK(st.st_mode):
                     continue
                 dbx_path = self.to_dbx_path(entry.path)
-                if self.is_pending_excluded_deletion(normalize(dbx_path)):
+                if self._pending_excluded_paths_cache and self.is_pending_excluded_deletion(
+                    normalize(dbx_path)
+                ):
                     # Prune pending excluded directories BEFORE walk() descends into
                     # them so unreadable surviving directories never abort startup.
                     continue

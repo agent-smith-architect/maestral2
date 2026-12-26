@@ -258,3 +258,37 @@ def test_periodic_scan_does_not_delete_existing_ignored_items(
     ):
         assert sync._on_local_deleted(tracked) is SyncStatus.Skipped
         lookup.assert_not_called()
+
+
+def test_scan_reuses_exact_matches_but_rechecks_missing_and_ignored_items(
+    m: Maestral, tmp_path: Path
+) -> None:
+    sync = m.sync
+    sync.dropbox_path = str(tmp_path)
+    (tmp_path / ".mignore").write_text("ignored\n")
+    sync.load_mignore_file()
+    (tmp_path / "ignored").touch()
+    (tmp_path / "present").touch()
+    (tmp_path / "folder").mkdir()
+    for name in ("present", "folder", "ignored", "gone"):
+        sync._index_table.save(
+            IndexEntry(
+                dbx_path_cased=f"/{name}",
+                dbx_path_lower=f"/{name}",
+                dbx_id=f"id:{name}",
+                item_type=ItemType.Folder if name == "folder" else ItemType.File,
+                rev="folder" if name == "folder" else "rev1",
+                last_sync=1.0,
+            )
+        )
+
+    cleanup: set[str] = set()
+    with mock.patch.object(
+        sync, "_exists_with_given_casing", wraps=sync._exists_with_given_casing
+    ) as probe:
+        events, _ = sync._get_local_changes_while_inactive(cleanup_paths=cleanup)
+    assert {Path(call.args[0]).name for call in probe.call_args_list} == {"ignored", "gone"}
+    assert {Path(e.src_path).name for e in events if e.event_type == "deleted"} == {
+        "ignored", "gone"
+    }
+    assert cleanup == {str(tmp_path / "ignored")}
