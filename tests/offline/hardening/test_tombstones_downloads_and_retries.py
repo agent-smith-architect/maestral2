@@ -1944,3 +1944,90 @@ def test_cold_hash_cache_upgrade_avoids_full_disk_rehash(
         events, _ = m.sync._get_local_changes_while_inactive()
     assert events == []
     mock_hash.assert_not_called()
+
+
+@pytest.mark.parametrize("old_type", [ItemType.File, ItemType.Folder])
+def test_inactive_type_replacement_with_preserved_mtime(
+    sync: SyncEngine, old_type: ItemType
+) -> None:
+    path = Path(sync.dropbox_path) / "Replaced"
+    if old_type is ItemType.File:
+        path.mkdir()
+        new_type = ItemType.Folder
+    else:
+        path.write_text("replacement")
+        new_type = ItemType.File
+    os.utime(path, (100, 100))
+    with sync._database_access():
+        sync._index_table.update(
+            _make_index_entry("/Replaced", item_type=old_type, last_sync=200)
+        )
+    events, _ = sync._get_local_changes_while_inactive()
+    changes = sync._sync_events_from_fs_events(sync._clean_local_events(events))
+    # Conversion hashes in parallel. Only the application order is guaranteed.
+    with patch.object(sync, "_create_remote_entry", side_effect=lambda e: e):
+        applied = sync.apply_local_changes(changes)
+    assert [(e.change_type, e.item_type) for e in applied] == [
+        (ChangeType.Removed, old_type),
+        (ChangeType.Added, new_type),
+    ]
+
+
+def test_download_cancelled_while_waiting_for_sync_lock(sync: SyncEngine) -> None:
+    cancel = threading.Event()
+    with (
+        sync.bind_cancel_event(cancel),
+        patch.object(sync, "sync_lock") as lock,
+        patch.object(sync._state, "set_many") as write,
+        patch.object(sync, "list_remote_changes_iterator") as fetch,
+    ):
+        lock.__enter__.side_effect = cancel.set
+        with pytest.raises(CancelledError):
+            sync.download_sync_cycle()
+    write.assert_not_called()
+    fetch.assert_not_called()
+
+
+def test_inactive_deletions_across_index_pages(sync: SyncEngine) -> None:
+    root = Path(sync.dropbox_path)
+    with sync._database_access(), sync._db.transaction():
+        for i in range(501):
+            sync._index_table.update(_make_index_entry(f"/Lost{i:03d}"))
+        for folder in ("Kept", "Missing"):
+            sync._index_table.update(
+                _make_index_entry(f"/{folder}", item_type=ItemType.Folder)
+            )
+    (root / "Kept").mkdir()
+    events, _ = sync._get_local_changes_while_inactive()
+    assert events == [
+        *(FileDeletedEvent(str(root / f"Lost{i:03d}")) for i in range(501)),
+        DirDeletedEvent(str(root / "Missing")),
+    ]
+
+
+def test_inactive_type_replacement_matches_old_folder_ignore_only(sync: SyncEngine) -> None:
+    root = Path(sync.dropbox_path)
+    (root / ".mignore").write_text("Replaced/\n")
+    sync.load_mignore_file()
+    path = root / "Replaced"
+    path.write_text("replacement")
+    with sync._database_access():
+        sync._index_table.update(
+            _make_index_entry("/Replaced", item_type=ItemType.Folder)
+        )
+    events, _ = sync._get_local_changes_while_inactive()
+    assert [e for e in events if e.src_path == str(path)] == [
+        DirDeletedEvent(str(path)),
+        FileCreatedEvent(str(path)),
+    ]
+
+
+def test_scan_root_spelling_and_boundaries(sync: SyncEngine) -> None:
+    root = sync.dropbox_path
+    assert sync.to_dbx_path(root) == "/"
+    assert sync.to_dbx_path(os.fsencode(root + "/Mixed/Child")) == "/Mixed/Child"
+    assert sync.to_dbx_path(root + "//Mixed/") == "/Mixed/"
+    with pytest.raises(ValueError):
+        sync.to_dbx_path(root + "-sibling/Child")
+    with patch.object(sync, "_is_fs_case_sensitive", False):
+        assert sync.to_dbx_path(root.swapcase() + "/Mixed") == "/Mixed"

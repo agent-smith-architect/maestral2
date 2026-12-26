@@ -5,6 +5,7 @@ import queue
 from pathlib import Path
 from unittest import mock
 
+import pytest
 from watchdog.events import FileCreatedEvent, FileModifiedEvent
 
 from maestral.constants import IDLE, SYNCING
@@ -252,3 +253,44 @@ def test_empty_upload_sync_cycle_does_not_activate_sync_status(
 
     assert did_work is False
     assert activated is False
+
+
+@pytest.mark.parametrize("count", [1, 100])
+def test_only_large_sync_batches_force_collection(
+    m: Maestral, tmp_path: Path, count: int
+) -> None:
+    sync = m.sync
+    sync.dropbox_path = str(tmp_path)
+    sync._state.set_many(
+        [("sync", "cursor", "current"), ("sync", "did_finish_indexing", True)]
+    )
+    sync.fs_events.enable()
+    for i in range(count):
+        path = tmp_path / f"sample{i}"
+        path.write_text("contents")
+        sync.fs_events.queue_event(FileModifiedEvent(str(path)))
+
+    list_local = sync.list_local_changes
+    with (
+        mock.patch.object(
+            sync, "list_local_changes", side_effect=lambda: list_local(max_batch_size=count)
+        ),
+        mock.patch.object(sync, "apply_local_changes") as upload,
+        mock.patch.object(sync, "notify_user"),
+        mock.patch("maestral.sync.gc.collect") as collect,
+    ):
+        assert sync.upload_sync_cycle()
+        changes = upload.call_args.args[0]
+        assert len(changes) == count
+        assert collect.called == (count == 100)
+        collect.reset_mock()
+
+        with (
+            mock.patch.object(
+                sync, "list_remote_changes_iterator", return_value=iter([(changes, "next")])
+            ),
+            mock.patch.object(sync, "apply_remote_changes", return_value=[]),
+        ):
+            sync.download_sync_cycle()
+        assert collect.called == (count == 100)
+        assert sync.remote_cursor == "next"

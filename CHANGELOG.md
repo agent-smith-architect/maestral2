@@ -1,3 +1,13 @@
+## v2.4.3
+
+* Full scans read fewer index columns and skip redundant path conversions.
+  Small uploads and downloads no longer force full garbage collection.
+* Replacing a file with a folder or a folder with a file while sync is
+  stopped now works even when the replacement has an older timestamp.
+  A folder-only ignore rule no longer hides the new file.
+* A download worker cancelled while waiting for another sync operation
+  now stops before requesting changes or updating indexing state.
+
 ## v2.4.2
 
 * If the Dropbox notification connection drops, Maestral keeps the file

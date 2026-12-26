@@ -167,6 +167,8 @@ umask = os.umask(0o22)
 os.umask(umask)
 
 NUM_THREADS = min(24, CPU_CORE_COUNT)
+# Leave routine sync traffic to Python's automatic cyclic garbage collector.
+_GC_BATCH_SIZE = 100
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -2407,11 +2409,15 @@ class SyncEngine:
         """
         path = os.fsdecode(local_path)
 
-        if not is_equal_or_child(path, self.dropbox_path, self.is_fs_case_sensitive):
+        # Directory walks already use the exact root spelling. Only normalize
+        # paths with a different spelling on case-insensitive filesystems.
+        root = self.dropbox_path
+        if path.startswith(root + "/") and not path.endswith("/"):
+            return "/" + path[len(root) :].lstrip("/")
+
+        if not is_equal_or_child(path, root, self.is_fs_case_sensitive):
             raise ValueError(f'"{path}" is not in "{self.dropbox_path}"')
-        return "/" + removeprefix(
-            path, self.dropbox_path, self.is_fs_case_sensitive
-        ).lstrip("/")
+        return "/" + removeprefix(path, root, self.is_fs_case_sensitive).lstrip("/")
 
     def to_dbx_path_lower(self, local_path: str | bytes) -> str:
         """
@@ -3257,6 +3263,27 @@ class SyncEngine:
         else:
             raise maestral_err
 
+    def _iter_unverified_index_paths(
+        self, verified_paths: set[str], batch_size: int = 500
+    ) -> Iterator[tuple[str, str, bool]]:
+        """Read only path and type for deletion checks, releasing the lock per page."""
+        query = (
+            "SELECT dbx_path_lower, dbx_path_cased, item_type FROM 'index' "
+            "WHERE dbx_path_lower > ? ORDER BY dbx_path_lower LIMIT ?"
+        )
+        # Index keys are filesystem-encoded absolute Dropbox paths starting with /.
+        last_key = b""
+        while True:
+            with self._database_access():
+                rows = self._db.execute(query, last_key, batch_size).fetchall()
+            for lower, cased, kind in rows:
+                path = os.fsdecode(cased)
+                if path not in verified_paths:
+                    yield os.fsdecode(lower), path, ItemType[kind] is ItemType.Folder
+            if len(rows) < batch_size:
+                return
+            last_key = rows[-1][0]
+
     def _get_local_changes_while_inactive(
         self,
         retry_paths_lower: Collection[str] = (),
@@ -3275,6 +3302,7 @@ class SyncEngine:
         Modified items: Are present in both and either have a mtime newer than the last
         sync, had a previously recorded upload failure in ``retry_paths_lower``, or
         show changed ctime/identity with a content hash differing from our index.
+        Type changes emit a deletion and creation regardless of mtime.
 
         :param retry_paths_lower: Normalized Dropbox paths with persisted upload errors
             that must be retried regardless of mtime vs ``local_cursor``.
@@ -3326,76 +3354,41 @@ class SyncEngine:
             is_dir = S_ISDIR(stat.st_mode)
             index_entry = self.get_index_entry_for_local_path(local_path)
 
-            # The walk already checked the ignore rules, type and spelling.
-            # Keep ambiguous Unicode spellings and type changes on the full
-            # reconciliation path. Each name is retained in only one set.
-            if (
-                index_entry is not None
-                and index_entry.is_directory == is_dir
-                and self.to_local_path_from_cased(index_entry.dbx_path_cased) == local_path
+            # The walk already applied ignore rules to the current type. A
+            # replacement emits its own deletion below, even if a directory-only
+            # rule matches the old type. Keep ambiguous spellings for reconciliation.
+            if index_entry is not None and (
+                is_dir != index_entry.is_directory
+                or self.to_local_path_from_cased(index_entry.dbx_path_cased) == local_path
             ):
-                verified_paths.add(local_path)
+                verified_paths.add(index_entry.dbx_path_cased)
             else:
                 observed_unicode_norm.add(normalize_unicode(local_path))
 
-            if index_entry:
-                is_new = False
-                last_sync = index_entry.last_sync or 0.0
-            else:
-                is_new = True
-                last_sync = 0.0
-
-            last_sync = max(last_sync, self.local_cursor)
-
-            # Check if item was created or modified since the last sync,
-            # but before we started the FileEventHandler (~snapshot_time).
-            mtime_check = snapshot_time > stat.st_mtime > last_sync
-            has_pending_retry = (
-                bool(retry_set) and self.to_dbx_path_lower(local_path) in retry_set
-            )
-            replaced_content = (
-                not is_new
-                and not is_dir
-                and not mtime_check
-                and not has_pending_retry
-                and index_entry is not None
-                and not index_entry.is_directory
-                and self._has_untracked_file_replacement(
-                    local_path, stat, index_entry, hash_map=hash_map
+            if index_entry is None:
+                changes.append(
+                    DirCreatedEvent(local_path) if is_dir else FileCreatedEvent(local_path)
                 )
-            )
-
-            # Always upload untracked items, persisted failed uploads, and replaced files.
-            is_modified = (
-                mtime_check or has_pending_retry or replaced_content
-            ) and not is_new
-
-            event: FileSystemEvent
-            event0: FileSystemEvent
-            event1: FileSystemEvent
-
-            if is_new:
+            elif is_dir != index_entry.is_directory:
+                # A replacement may have preserved an older modification time.
                 if is_dir:
-                    event = DirCreatedEvent(local_path)
+                    changes.extend(
+                        (FileDeletedEvent(local_path), DirCreatedEvent(local_path))
+                    )
                 else:
-                    event = FileCreatedEvent(local_path)
-                changes.append(event)
-
-            elif is_modified:
-                if is_dir and index_entry.is_directory:  # type: ignore
-                    # We don't emit `DirModifiedEvent`s.
-                    pass
-                elif not is_dir and not index_entry.is_directory:  # type: ignore
-                    event = FileModifiedEvent(local_path)
-                    changes.append(event)
-                elif is_dir:
-                    event0 = FileDeletedEvent(local_path)
-                    event1 = DirCreatedEvent(local_path)
-                    changes += [event0, event1]
-                elif not is_dir:
-                    event0 = DirDeletedEvent(local_path)
-                    event1 = FileCreatedEvent(local_path)
-                    changes += [event0, event1]
+                    changes.extend(
+                        (DirDeletedEvent(local_path), FileCreatedEvent(local_path))
+                    )
+            elif not is_dir:
+                last_sync = max(index_entry.last_sync or 0.0, self.local_cursor)
+                if (
+                    snapshot_time > stat.st_mtime > last_sync
+                    or (retry_set and self.to_dbx_path_lower(local_path) in retry_set)
+                    or self._has_untracked_file_replacement(
+                        local_path, stat, index_entry, hash_map=hash_map
+                    )
+                ):
+                    changes.append(FileModifiedEvent(local_path))
 
         del hash_map
 
@@ -3409,18 +3402,13 @@ class SyncEngine:
             ]
 
         # Get deleted items.
-        for entry in self.iter_index():
+        for lower, cased, is_dir in self._iter_unverified_index_paths(verified_paths):
             if unreadable_dirs_lower and any(
-                is_equal_or_child(entry.dbx_path_lower, unreadable)
-                for unreadable in unreadable_dirs_lower
+                is_equal_or_child(lower, unreadable) for unreadable in unreadable_dirs_lower
             ):
                 continue
-            local_path_indexed = self.to_local_path_from_cased(entry.dbx_path_cased)
-            if local_path_indexed in verified_paths:
-                continue
-            is_mignore = remove_ignored and self._is_mignore_path(
-                entry.dbx_path_cased, entry.is_directory
-            )
+            local_path_indexed = self.to_local_path_from_cased(cased)
+            is_mignore = remove_ignored and self._is_mignore_path(cased, is_dir)
             try:
                 exists_or_unicode_equiv = (
                     self._exists_with_given_casing(local_path_indexed)
@@ -3436,11 +3424,11 @@ class SyncEngine:
             if is_mignore or not exists_or_unicode_equiv:
                 if is_mignore and exists_or_unicode_equiv and cleanup_paths is not None:
                     cleanup_paths.add(local_path_indexed)
-                if entry.is_directory:
-                    event = DirDeletedEvent(local_path_indexed)
-                else:
-                    event = FileDeletedEvent(local_path_indexed)
-                changes.append(event)
+                changes.append(
+                    DirDeletedEvent(local_path_indexed)
+                    if is_dir
+                    else FileDeletedEvent(local_path_indexed)
+                )
 
         # Ensure that the local Dropbox folder still exists before returning changes.
         # This prevents a deletion of the Dropbox folder from being incorrectly
@@ -3566,10 +3554,10 @@ class SyncEngine:
                 else:
                     self._local_cursor = cursor
 
-            # Free memory early to prevent fragmentation on non-empty batches.
-            del changes
             if did_work:
                 self._clear_caches()
+            if len(changes) >= _GC_BATCH_SIZE:
+                del changes
                 gc.collect()
 
             if self._is_cancelled():
@@ -3637,9 +3625,8 @@ class SyncEngine:
         ):
             local_cursor = prev_cursor
 
-        # Free memory early to prevent fragmentation on non-empty batches.
-        del events
-        if sync_events:
+        if len(events) >= _GC_BATCH_SIZE:
+            del events
             gc.collect()
 
         return sync_events, local_cursor
@@ -4025,7 +4012,7 @@ class SyncEngine:
             cleaned_events.extend(events)
 
         # Free memory early to prevent fragmentation on large bursts.
-        large_batch = len(events_for_path) >= 100
+        large_batch = len(events_for_path) >= _GC_BATCH_SIZE
         del events_for_path
         del moved_from_to
         del moved_events_to_recombine
@@ -5285,6 +5272,10 @@ class SyncEngine:
         Calling this method will perform a full indexing if this is the first download.
         """
         with self.sync_lock:
+            # A previous sync generation may have been stopped while waiting here.
+            if self._is_cancelled():
+                raise CancelledError("Sync cancelled")
+
             if self.remote_cursor == "":
                 self._state.set_many(
                     [
@@ -5332,10 +5323,9 @@ class SyncEngine:
                 if self._is_cancelled():
                     raise CancelledError("Sync cancelled")
 
-                # Empty cursor checks have no batch to collect.
-                if changes:
-                    del changes
-                    del downloaded
+                large_batch = len(changes) >= _GC_BATCH_SIZE
+                del changes, downloaded
+                if large_batch:
                     gc.collect()
 
             self._state.set_many(
