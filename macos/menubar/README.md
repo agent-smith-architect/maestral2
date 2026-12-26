@@ -16,7 +16,9 @@ The clock icon appears while the menu checks status or starts syncing. The menu
 refreshes every few seconds during startup. When the service is up to date,
 the menu checks the sync log timestamp every 30 seconds and skips launching
 Python if the log is unchanged. It requests live status again after about two
-minutes, sooner if the log changes or you open the menu.
+minutes, sooner if the log changes or you open the menu. Background menu
+checks stop while the displays sleep and resume with a fresh status check
+when they wake. The sync service continues running independently.
 
 If the menu helper fails, choose **Show Details…** for the error and recovery
 steps. You can still open the last known Dropbox folder and sync log. If the

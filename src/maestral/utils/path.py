@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 # third party imports
 import xattr
 
-from ..constants import IS_LINUX, IS_MACOS
+from .._platform import IS_LINUX, IS_MACOS
 
 # local imports
 from .hashing import DropboxContentHasher

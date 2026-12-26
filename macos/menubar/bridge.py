@@ -1,6 +1,5 @@
 """Read status and operate the existing sync daemon for the native menu."""
 
-import configparser
 import json
 import os
 import subprocess
@@ -8,7 +7,7 @@ import sys
 
 from Pyro5 import config as pyro_config
 
-from maestral.constants import BUNDLE_ID
+from maestral._platform import BUNDLE_ID
 from maestral.daemon import CommunicationError, MaestralProxy, is_running, wait_for_startup
 from maestral.utils.appdirs import get_autostart_path, get_conf_path, get_log_path
 
@@ -86,6 +85,8 @@ def main(action: str) -> None:
             if state.get("configured") is False and not state.get("starting") and not state["issue_count"]:
                 result.update(status=LINK_INSTRUCTIONS, usage=None, recent=[], canToggle=False)
     except CommunicationError:
+        import configparser
+
         waiting = is_running(profile)
         if waiting:
             result.update(status="Waiting for sync service", starting=True)

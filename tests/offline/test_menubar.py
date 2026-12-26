@@ -1,5 +1,6 @@
 import json
 import plistlib
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -7,6 +8,24 @@ from unittest.mock import patch
 import pytest
 
 from macos.menubar import bridge, install
+
+
+def test_menu_startup_skips_package_metadata_and_icon() -> None:
+    # Exercise a fresh process. Other tests have already imported the full daemon.
+    probe = """
+import sys
+from macos.menubar import bridge
+assert "maestral.constants" not in sys.modules
+from maestral import constants
+assert bridge.BUNDLE_ID == constants.BUNDLE_ID
+assert constants.APP_ICON_PATH.is_file()
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=20,
+    )
 
 
 def test_menu_waits_for_a_running_service(capsys: pytest.CaptureFixture[str]) -> None:

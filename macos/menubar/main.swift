@@ -114,6 +114,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var busy = false
     private var pendingAction: String?
     private var timer: Timer?
+    private var displaysAsleep = false
     private var lastRequest = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -130,12 +131,29 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(log, "Open Sync Log", "doc.text", #selector(openLog))
         add(NSMenuItem(), "Quit Menu Bar", "power", #selector(quit))
         item.menu = menu
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(displaysDidSleep),
+                              name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(displaysDidWake),
+                              name: NSWorkspace.screensDidWakeNotification, object: nil)
         render()
+        request("status")
+    }
+
+    @objc private func displaysDidSleep(_ notification: Notification) {
+        displaysAsleep = true
+        timer?.invalidate()
+    }
+
+    @objc private func displaysDidWake(_ notification: Notification) {
+        displaysAsleep = false
         request("status")
     }
 
     private func scheduleRefresh(soon: Bool = false) {
         timer?.invalidate()
+        // A request can finish after the displays have gone to sleep.
+        guard !displaysAsleep else { return }
         let checking = soon || state.inTransition
         let refreshTimer = Timer(timeInterval: checking ? 3 : 30, repeats: false) { [weak self] _ in
             guard let self else { return }

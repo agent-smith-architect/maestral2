@@ -40,7 +40,7 @@ from Pyro5.api import (
 from Pyro5.errors import CommunicationError
 
 from . import core, exceptions, models
-from .constants import ENV, IS_MACOS
+from ._platform import ENV, IS_MACOS
 from .database.orm import Model
 
 # local imports

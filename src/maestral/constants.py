@@ -5,7 +5,6 @@ be kept free of memory heavy imports.
 
 import os
 import pathlib
-import platform
 
 # system imports
 import sys
@@ -13,6 +12,13 @@ from contextlib import AbstractContextManager
 from enum import Enum
 from importlib.metadata import PackageNotFoundError, metadata
 from importlib.resources import as_file, files
+
+from ._platform import (
+    BUNDLE_ID as BUNDLE_ID,
+    ENV as ENV,
+    IS_LINUX as IS_LINUX,
+    IS_MACOS as IS_MACOS,
+)
 
 
 def resource_path(package: str, resource: str) -> AbstractContextManager[pathlib.Path]:
@@ -35,9 +41,7 @@ for package in (
 
 # app
 APP_NAME = "Maestral"
-BUNDLE_ID = "com.samschott.maestral"
 APP_ICON_PATH = resource_path("maestral.resources", "maestral.png").__enter__()
-ENV = {"PYTHONOPTIMIZE": "2", "LC_CTYPE": "UTF-8"}
 DEFAULT_CONFIG_NAME = "maestral"
 
 # sync
@@ -94,10 +98,6 @@ class FileStatus(Enum):
     Error = "error"
     Synced = "up to date"
 
-
-# platform detection
-IS_MACOS = platform.system() == "Darwin"
-IS_LINUX = platform.system() == "Linux"
 
 # keys
 DROPBOX_APP_KEY = os.environ.get("MAESTRAL_DROPBOX_APP_KEY") or "2jmbq42w7vof78h"

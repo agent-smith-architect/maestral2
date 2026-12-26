@@ -1,3 +1,10 @@
+## v2.4.4
+
+* The Mac menu stops checking status while the displays sleep and refreshes
+  when they wake. File syncing continues independently.
+* Menu requests and other daemon clients start faster by skipping package
+  metadata and notification icon lookups they do not need.
+
 ## v2.4.3
 
 * Full scans read fewer index columns and skip redundant path conversions.
