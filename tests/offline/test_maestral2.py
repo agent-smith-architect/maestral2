@@ -381,7 +381,7 @@ def test_moved_symlink_reads_dest_path_target(sync: SyncEngine) -> None:
 
 
 def test_check_connection_defaults_to_https() -> None:
-    with patch("maestral.utils.integration.requests.head") as head_mock:
+    with patch("requests.head") as head_mock:
         assert check_connection("api.dropboxapi.com", timeout=3)
     head_mock.assert_called_once_with("https://api.dropboxapi.com", timeout=3)
 

@@ -32,6 +32,18 @@ struct SyncState: Decodable {
 
     var inTransition: Bool { starting == true || pausing == true }
 
+    // Checking the log timestamp is cheaper than starting Python. Only use
+    // it as a hint between live checks. Opening the menu always asks the daemon.
+    func canDeferPoll(since lastRequest: Date, now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(lastRequest)
+        guard idle == true, connected == true, paused == false, !inTransition,
+              issueCount == 0, errorDetail == nil, age >= 0, age < 120,
+              let log, !log.isEmpty,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: log),
+              let modified = attrs[.modificationDate] as? Date else { return false }
+        return modified < lastRequest
+    }
+
     var symbol: String {
         if errorDetail != nil || (issueCount ?? 0) > 0 { return "exclamationmark.triangle" }
         if inTransition { return "clock" }
@@ -102,6 +114,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var busy = false
     private var pendingAction: String?
     private var timer: Timer?
+    private var lastRequest = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -125,7 +138,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer?.invalidate()
         let checking = soon || state.inTransition
         let refreshTimer = Timer(timeInterval: checking ? 3 : 30, repeats: false) { [weak self] _ in
-            self?.request("status")
+            guard let self else { return }
+            if !checking && self.state.canDeferPoll(since: self.lastRequest) {
+                self.scheduleRefresh()
+            } else {
+                self.request("status")
+            }
         }
         refreshTimer.tolerance = checking ? 0.5 : 5
         RunLoop.main.add(refreshTimer, forMode: .common)
@@ -262,6 +280,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         busy = true
+        lastRequest = Date()
         DispatchQueue.global(qos: .utility).async {
             let next = readBridge(action)
             DispatchQueue.main.async {

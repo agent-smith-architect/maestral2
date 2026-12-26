@@ -13,7 +13,10 @@ A checkmark means the folder is up to date. Choose **Recent Changes** to see the
 Run `maestral start` in Terminal to link Dropbox and choose a folder for the default profile. Enable daemon autostart with `maestral autostart -Y`. If the service is stopped, select **Start Sync Service** to load the login job immediately. The menu connects to the daemon over its local socket. When you move the Python environment or upgrade the companion, rerun the installer with the desired interpreter.
 
 The clock icon appears while the menu checks status or starts syncing. The menu
-refreshes every few seconds during startup. Opening it requests a fresh status.
+refreshes every few seconds during startup. When the service is up to date,
+the menu checks the sync log timestamp every 30 seconds and skips launching
+Python if the log is unchanged. It requests live status again after about two
+minutes, sooner if the log changes or you open the menu.
 
 If the menu helper fails, choose **Show Details…** for the error and recovery
 steps. You can still open the last known Dropbox folder and sync log. If the

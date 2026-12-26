@@ -13,8 +13,6 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
-
 __all__ = [
     "cat",
     "get_inotify_limits",
@@ -120,6 +118,10 @@ def check_connection(
         this logger with the level DEBUG.
     :returns: Connection availability.
     """
+    # Local clients such as the menu import SystemdNotifier via the daemon
+    # module but never make network requests.
+    import requests
+
     if urlparse(hostname).scheme not in ["http", "https"]:
         hostname = "https://" + hostname
     try:
